@@ -191,12 +191,13 @@ async def period_totals(first: str, end: str) -> list[dict]:
     grouped = {}
     for day, currency, pnl in rows:
         entry = grouped.setdefault((day, currency), {
-            "date": day, "currency": currency, "gross": 0.0, "open": 0, "wins": 0, "losses": 0,
+            "date": day, "currency": currency, "gross": 0.0, "open": 0, "closed": 0, "wins": 0, "losses": 0,
         })
         if pnl is None:
             entry["open"] += 1
         else:
             entry["gross"] += pnl
+            entry["closed"] += 1
             entry["wins"] += int(pnl > 0)
             entry["losses"] += int(pnl < 0)
     return [grouped[key] for key in sorted(grouped)]

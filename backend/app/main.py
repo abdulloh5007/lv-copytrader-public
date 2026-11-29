@@ -68,7 +68,11 @@ from app.trading.constants import margin_mode_name
 from app.trading.daily_simulation import summary as daily_simulation_summary, watch as watch_daily_simulation
 from app.trading.daily_target import monitor_daily_target
 from app.trading.executor import Executor
+from app.trading.exit_review import watch as watch_exit_reviews
+from app.trading.gold_break_even import watch as watch_gold_break_even
 from app.trading.guards import SlWatchdog
+from app.trading.lot_comparison import public_chart as comparison_chart, watch as watch_lot_comparison
+from app.trading.tp75_simulation import public_chart as tp75_chart, watch as watch_tp75_simulation
 from app.trading.performance import TZ, run_performance
 from app.trading.quote_cache import run_quote_cache
 from app.trading.reconcile import reconcile
@@ -661,8 +665,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             settings.PERFORMANCE_PUBLIC or settings.PERFORMANCE_TELEGRAM
         ):
             runtime.tasks["performance"] = asyncio.create_task(run_performance(runtime, app.state))
+            runtime.tasks["exit_review"] = asyncio.create_task(watch_exit_reviews(runtime))
+            if settings.PERFORMANCE_PUBLIC:
+                runtime.tasks["lot_comparison"] = asyncio.create_task(watch_lot_comparison(runtime))
+                runtime.tasks["tp75_simulation"] = asyncio.create_task(watch_tp75_simulation(runtime))
         if runtime is not None and settings.DAILY_PROFIT_TARGET_PERCENT:
             runtime.tasks["daily_target"] = asyncio.create_task(monitor_daily_target(runtime))
+        if runtime is not None:
+            runtime.tasks["gold_break_even"] = asyncio.create_task(watch_gold_break_even(runtime))
         if runtime is not None and settings.DAILY_PROFIT_DYNAMIC_GOLD_SIZE:
             runtime.tasks["daily_simulation"] = asyncio.create_task(watch_daily_simulation(runtime))
         log.info("startup_complete seconds=%.2f", time.time() - boot)
@@ -835,7 +845,8 @@ def _mount_spa(app: FastAPI) -> None:
         """Return a real file when one exists, otherwise the SPA shell."""
         if full_path == "api" or full_path.startswith("api/"):
             return _error_response(404, "not_found", f"no API route for /{full_path}")
-        candidate = _safe_child(dist, full_path)
+        document = "performance.html" if full_path.rstrip("/") == "performance" else full_path
+        candidate = _safe_child(dist, document)
         if candidate is not None and candidate.is_file():
             # Hashed assets are immutable and may be cached; an HTML file is a shell whose
             # asset names change with every build, so it never is.
@@ -1003,9 +1014,16 @@ def create_app() -> FastAPI:
     _include_router(app, demo_api, "demo")
 
     @app.get("/api/performance", tags=["performance"])
-    async def performance_snapshot(request: Request) -> JSONResponse:
+    async def performance_snapshot(request: Request, chart: date | None = None, scenario: str = "comparison") -> JSONResponse:
         if not settings.PERFORMANCE_PUBLIC or not settings.PERFORMANCE_START_DATE:
             return _error_response(404, "not_found", "Performance has not been shared")
+        if chart is not None:
+            if scenario in ("comparison", "tp75", "tp75_addons") and settings.PERFORMANCE_START_DATE <= chart <= datetime.now(TZ).date():
+                candles = (await comparison_chart(chart) if scenario == "comparison"
+                           else await tp75_chart(chart, include_addons=scenario == "tp75_addons"))
+                if candles is not None:
+                    return JSONResponse(candles)
+            return _error_response(404, "not_found", "No chart for this day")
         snapshot = getattr(request.app.state, "performance_snapshot", None)
         if snapshot is None:
             return _error_response(503, "unavailable", "Performance is loading")

@@ -71,6 +71,7 @@ from app.trading.constants import (
     POSITION_TYPE_SELL,
 )
 from app.trading.symbols import server_time_offset
+from app.trading.manual_gold import matches_manual_gold
 from app.util.logging import get_logger
 
 if TYPE_CHECKING:  # pragma: no cover - type-checker only; importing Runtime here is a cycle
@@ -616,6 +617,12 @@ async def _link_tickets(
 
     tickets = live.tickets
     existing = await _load_by_ticket(session, sorted(tickets))
+    account = None
+    if any(row.operator_gold_binding for row in existing.values()):
+        try:
+            account = await runtime.rpc.account_info()
+        except Exception as exc:
+            log.warning("manual_gold_account_unavailable error=%s", type(exc).__name__)
     link_cache: dict[str, SignalLink] = {}
 
     created_events: list[tuple[str, dict[str, Any]]] = []
@@ -638,9 +645,11 @@ async def _link_tickets(
         """Create or refresh the Trade row behind one live ticket."""
         ticket = int(live_row.ticket)
         magic = int(live_row.magic)
-        ours = magic == our_magic
         comment = str(_optional(live_row, "comment", "") or "")
         row = existing.get(ticket)
+        ours = magic == our_magic or (
+            is_position and row is not None and matches_manual_gold(live_row, account, row.operator_gold_binding)
+        )
 
         if row is None:
             link = await _link_for(comment) if ours else SignalLink()

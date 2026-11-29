@@ -100,7 +100,9 @@ from app.trading.constants import (
 from app.trading.daily_gold_size import GoldDaySize, gold_size_error, size_gold_for_day
 from app.trading.daily_simulation import record as record_simulation, revise as revise_simulation
 from app.trading.daily_target import TARGET_REACHED, UNAVAILABLE, check_daily_goal, daily_target, dynamic_gold_size_enabled
+from app.trading.gold_break_even import PENDING as GOLD_BE_PENDING, request as request_gold_break_even
 from app.trading.reconcile import make_comment
+from app.trading.manual_gold import matches_manual_gold
 from app.trading.symbols import (
     Quote,
     SymbolRef,
@@ -507,6 +509,8 @@ class _Plan:
     gold_addon_channel_stop: float | None = None
     gold_addon_auto_tp: bool = False
     gold_single_fallback_distance: float | None = None
+    gold_single_position: bool = False
+    gold_addon_parent_ticket: int | None = None
     gold_day_size: GoldDaySize | None = None
 
     def summary(self) -> dict[str, Any]:
@@ -1353,6 +1357,7 @@ class Executor:
         magic = int(self.settings.MAGIC_NUMBER)
         refs = await self._ref_cache(str(p.symbol) for p in rows)
         index = await self._trade_index([int(p.ticket) for p in rows])
+        adopted = await self._verified_manual_gold_tickets(rows)
 
         positions: list[dict[str, Any]] = []
         for p in rows:
@@ -1385,7 +1390,7 @@ class Executor:
                     "digits": None if ref is None else ref.digits,
                     "magic": int(p.magic),
                     "comment": str(p.comment),
-                    "external": int(p.magic) != magic,
+                    "external": int(p.magic) != magic and int(p.ticket) not in adopted,
                     "opened_at": _broker_iso(p.time),
                     "signal_ref": link.get("signal_ref"),
                     "run_id": link.get("run_id"),
@@ -2088,7 +2093,7 @@ class Executor:
 
     async def _uz_gold_addon_context(self, ctx: RunContext, *, claimed: bool) -> tuple[Any, ...]:
         """Resolve an independent add-on from its source signal, not position state."""
-        from app.ai.uz_gold_addon import addon_channel_stop, addon_price
+        from app.ai.uz_gold_addon import addon_channel_stop, addon_channel_target, addon_price
         from app.ai.uz_gold_zone import entry_identity, parse_uz_gold_post
         from app.trading.symbols import server_time_offset, _strip_suffix
         from types import SimpleNamespace
@@ -2115,8 +2120,10 @@ class Executor:
             claim = (await session.execute(select(GoldAddonClaim).where(
                 GoldAddonClaim.source_id == row.source_id, GoldAddonClaim.message_id == row.message_id
             ))).scalars().first()
-            if (claimed and (claim is None or claim.run_id != ctx.run_id)) or (not claimed and claim is not None):
+            if claim is not None and (claim.run_id != ctx.run_id or claim.dispatched):
                 raise ConfigError("add-on was already claimed")
+            if claimed and claim is None:
+                raise ConfigError("add-on claim is unavailable")
             parent_id = int(row.reply_to_message_id)
             root_id = await guards.root_message_id(session, row.source_id, parent_id)
             if policy.get("mode") == "small_account":
@@ -2163,6 +2170,7 @@ class Executor:
                 raise ConfigError("source signal has ambiguous saved targets")
             symbol = str(compatible[0].symbol) if compatible else None
             source_entry = float(compatible[0].entry_price) if compatible else None
+            parent_ticket = next((int(t.ticket) for t in by_index[0] if t.signal_ref == original.signal_ref), None)
         side = identity[0]
         if symbol:
             ref = await self.resolver.get(symbol)
@@ -2190,8 +2198,9 @@ class Executor:
             raise ConfigError("quote_outside_addon_zone")
         try:
             channel_stop = addon_channel_stop(str(row.text or ""), reference=target)
+            addon_tp = addon_channel_target(str(row.text or ""), reference=target)
         except ValueError as exc:
-            raise ConfigError("add-on channel stop is ambiguous") from exc
+            raise ConfigError(str(exc)) from exc
         if channel_stop is not None and not (channel_stop < entry if side == "buy" else channel_stop > entry):
             raise ConfigError("add-on channel stop is invalid for the current direction")
         # Only a target printed in the original channel signal is inherited.
@@ -2205,15 +2214,19 @@ class Executor:
         zone_unverified = (source_entry is None and (source.zone is None or
                            (min(abs(reference - source.zone[0]), abs(reference - source.zone[1])) > 30
                             and not source.zone[0] <= reference <= source.zone[1])))
-        channel_tp = (source.targets[0] if source.kind == "entry" and source.side == side
-                      and source.targets and not zone_unverified else 0.0)
+        if addon_tp is not None and not (addon_tp > entry if side == "buy" else addon_tp < entry):
+            raise ConfigError("add-on channel target is invalid for the current direction")
+        channel_tp = addon_tp or (source.targets[0] if source.kind == "entry" and source.side == side
+                                  and source.targets and not zone_unverified else 0.0)
         tp = (channel_tp if math.isfinite(channel_tp) and channel_tp > 0
               and (channel_tp > entry if side == "buy" else channel_tp < entry) else 0.0)
-        return row, policy, SimpleNamespace(side=side), SimpleNamespace(tp=tp, sl=channel_stop), ref, quote
+        return row, policy, SimpleNamespace(side=side, parent_ticket=parent_ticket), SimpleNamespace(tp=tp, sl=channel_stop), ref, quote
 
     async def _uz_gold_addon_guard(self, ctx: RunContext, plan: _Plan) -> str | None:
         try:
             _row, policy, trade, position, ref, quote = await self._uz_gold_addon_context(ctx, claimed=True)
+            if plan.gold_single_position and trade.parent_ticket != plan.gold_addon_parent_ticket:
+                return "the original position for the add-on changed before order"
             entry = float(quote.ask if plan.side == "buy" else quote.bid)
             first_tp = float(position.tp or 0)
             expected_tp = (pricing.one_r_take_profit(ref, plan.side, plan.entry, plan.sl)
@@ -2247,6 +2260,8 @@ class Executor:
                 return await guards.check_armed(session)
         except asyncio.CancelledError:
             raise
+        except ConfigError as exc:
+            return "gold channel add-on refused: " + exc.message
         except Exception as exc:  # noqa: BLE001 - fail closed without guessing broker state
             log.warning("uz_gold_addon_guard_failed error=%s", type(exc).__name__)
             return "add-on could not be verified before order"
@@ -2288,6 +2303,8 @@ class Executor:
             plan.gold_addon_stop_distance = None if position.sl is not None else distance
             plan.gold_addon_channel_stop = position.sl
             plan.gold_addon_auto_tp = first_tp <= 0
+            plan.gold_single_position = policy.get("mode") == "small_account"
+            plan.gold_addon_parent_ticket = trade.parent_ticket
             if dynamic:
                 self._attach_daily_size(plan, size)
             refusal = await self._gate(ctx, plan)
@@ -2296,11 +2313,18 @@ class Executor:
             refusal = await self._check_margin(plan)
             if refusal is not None:
                 return refusal
-            # The durable claim commits before any broker call. A crash, edit or replay
-            # may miss an add-on, but can never make this post send another one.
+            # Reserve the post before any broker order checks. Only this run can
+            # resume its reservation until the durable dispatch marker is set.
             async with session_scope() as session:
-                session.add(GoldAddonClaim(source_id=row.source_id, message_id=row.message_id, run_id=ctx.run_id))
-                await session.flush()
+                claim = (await session.execute(select(GoldAddonClaim).where(
+                    GoldAddonClaim.source_id == row.source_id, GoldAddonClaim.message_id == row.message_id,
+                ))).scalar_one_or_none()
+                if claim is None:
+                    session.add(GoldAddonClaim(source_id=row.source_id, message_id=row.message_id,
+                                               run_id=ctx.run_id, dispatched=False))
+                    await session.flush()
+                elif claim.run_id != ctx.run_id or claim.dispatched:
+                    return _refuse("add-on was already claimed", stage="channel_profile")
             try:
                 return await self._execute_plan(ctx, plan, reason="gold channel add-on")
             except asyncio.CancelledError:
@@ -2339,7 +2363,7 @@ class Executor:
                                  fallback_distance=fallback_distance, channel_targets=targets,
                                  goal=goal, max_volume=max_volume)
         if size is None:
-            return None, _refuse("No broker lot meets the daily risk, margin and 1:1.5 reward requirements.",
+            return None, _refuse("No broker lot meets the daily risk, margin and protection requirements.",
                                  stage="daily_target_sizing")
         return size, None
 
@@ -2377,7 +2401,6 @@ class Executor:
                 volume_max=float(plan.ref.volume_max), volume_step=float(plan.ref.volume_step),
                 margin_mode=plan.margin_mode, stop_distance=float(policy["stop_distance"]),
                 order_count=1 if plan.gold_day_size or policy.get("mode") == "small_account" else 2,
-                max_targets=None if plan.gold_day_size else 2,
                 clock_offset=offset, edited=bool(row.edit_date) and row.id == ctx.message_row_id and not (ctx.first_observed_edit or ctx.corrected_entry),
                 catchup=bool(row.catchup),
                 max_signal_age=float(policy["entry_wait_seconds"]) if ctx.waiting_for_zone else 60.0,
@@ -2393,8 +2416,7 @@ class Executor:
                         or (candidate.channel_stop_supplied and (
                             candidate.stop is None or abs(candidate.stop - size.stop) > (
                                 0.5 if candidate.channel_stop_pips is not None else max(plan.ref.point, 1e-8))))
-                        or (candidate.targets and not any(abs(tp - size.take_profit) <= plan.ref.point
-                                                         for tp in candidate.targets))):
+                        or (candidate.targets and abs(candidate.targets[0] - size.take_profit) > plan.ref.point)):
                     return "gold channel direction or levels changed before order"
                 error = gold_size_error(plan.ref, quote, plan.side, size)
                 if error:
@@ -2428,7 +2450,7 @@ class Executor:
 
     @_serialize_broker_write
     async def open_uz_gold_signal(self, ctx: RunContext) -> dict[str, Any]:
-        """Open a verified two-leg signal with an SL on each order; never called by AI tools."""
+        """Open a verified gold signal with an SL on each order; never called by AI tools."""
         from app.ai.uz_gold_plan import plan_gold_entry
         from app.trading.symbols import server_time_offset, _strip_suffix
         try:
@@ -2467,7 +2489,6 @@ class Executor:
                 volume_max=float(ref.volume_max), volume_step=float(ref.volume_step),
                 margin_mode=mode, stop_distance=float(policy["stop_distance"]),
                 order_count=1 if dynamic or policy.get("mode") == "small_account" else 2,
-                max_targets=None if dynamic else 2,
                 clock_offset=offset, edited=bool(row.edit_date) and row.id == ctx.message_row_id and not (ctx.first_observed_edit or ctx.corrected_entry),
                 catchup=bool(row.catchup),
                 max_signal_age=float(policy["entry_wait_seconds"]) if ctx.waiting_for_zone else 60.0,
@@ -2494,6 +2515,7 @@ class Executor:
             if refusal is not None:
                 return refusal
             assert plan is not None
+            plan.gold_single_position = single
             if planning_text != str(row.text or ""):
                 plan.notes.append("Targets inherited from the previous verified channel signal.")
             if dynamic:
@@ -2621,6 +2643,10 @@ class Executor:
                 return _refuse("unthreaded break-even request cannot be matched safely", stage="channel_profile")
             if not is_be and not row.edit_date and row.reply_to_message_id is None:
                 return _refuse("target update is not an edit or a reply", stage="channel_profile")
+            if row.reply_to_message_id:
+                adopted = await self._update_adopted_gold_addon(ctx, row, is_be=is_be)
+                if adopted is not None:
+                    return adopted
             async with session_scope() as session:
                 family_trades = await guards.live_chain_trades(session, row.signal_ref)
                 family_trades = [t for t in family_trades if not t.external and t.kind == "position"
@@ -2654,7 +2680,12 @@ class Executor:
                 reference = float(trades[0].entry_price)
                 before = parse_uz_gold_post(str(original.text or ""), quote=reference, fallback_levels=True)
                 after = parse_uz_gold_post(str(row.text or ""), quote=reference, fallback_levels=True)
-                if len(after.targets) > 2:
+                if count == 1:
+                    targets = after.targets[:1]
+                    if not targets and after.verified_first_target is not None:
+                        targets = (after.verified_first_target,)
+                    after = replace(after, targets=targets)
+                elif len(after.targets) > 2:
                     after = replace(after, targets=after.targets[:2])
                 if row.reply_to_message_id is not None and before.kind == "entry":
                     stop_reply = stop_only_post(str(row.text or ""))
@@ -2700,7 +2731,7 @@ class Executor:
                         or (not after.targets and after.sl is None and after.sl_pips is None)):
                     return _refuse("updated targets conflict with the original signal", stage="channel_profile")
             work = replace(ctx, signal_ref=trades[0].signal_ref, origin="uz_gold_management", bypass_arm=True)
-            changed, unchanged, failures = [], [], []
+            changed, unchanged, failures, pending = [], [], [], []
             for trade in sorted(trades, key=lambda t: t.split_index):
                 await self._uz_gold_context(ctx)
                 position, refusal = await self._find_position(trade.ticket)
@@ -2721,8 +2752,12 @@ class Executor:
                     ref = await self.resolver.get(str(position.symbol))
                     stop = pricing.breakeven_stop(ref, side, entry,
                                                    buffer_points=int(self.settings.LADDER_BE_BUFFER_POINTS))
-                    result = await self.modify_position(work, ticket=int(position.ticket), sl=stop,
-                                                        reason="channel requested break-even", notify=False)
+                    result = await request_gold_break_even(self, position, side, stop, work, ctx)
+                    if result.get("pending"):
+                        pending.append(int(position.ticket))
+                        if result.get("new_pending"):
+                            self._notify("attention", GOLD_BE_PENDING, link=await self._permalink_for(ctx))
+                        continue
                 else:
                     index = int(trade.split_index)
                     if index not in (0, 1):
@@ -2800,6 +2835,8 @@ class Executor:
                                action=action, updated=changed, unchanged=unchanged)
             message = ("Break-even applied to matching positions." if is_be else
                        "Channel levels applied to the existing positions.")
+            if pending:
+                message = f"{message} {GOLD_BE_PENDING}" if changed else GOLD_BE_PENDING
             if not is_be and after.ignored_levels:
                 message += " Unusable channel levels ignored: " + ", ".join(after.ignored_levels) + "."
             if changed:
@@ -2813,7 +2850,7 @@ class Executor:
                                         detail=detail, signal_ref=trades[0].signal_ref)
                 if rendered:
                     self._notify("modified", rendered, link=await self._permalink_for(ctx))
-            return {"ok": True, "action": action, "updated": changed, "unchanged": unchanged,
+            return {"ok": True, "action": action, "updated": changed, "unchanged": unchanged, "pending_tickets": pending,
                     "message": message}
         except asyncio.CancelledError:
             raise
@@ -4075,6 +4112,92 @@ class Executor:
             )
             return None
 
+    async def _update_adopted_gold_addon(self, ctx: RunContext, row: Message, *, is_be: bool) -> dict[str, Any] | None:
+        """Apply a protection instruction addressed directly to an enrolled add-on."""
+        from app.ai.uz_gold_zone import parse_uz_gold_post
+
+        signal = f"SIG:{row.source_id}:{row.reply_to_message_id}"
+        async with session_scope() as session:
+            trade = (await session.execute(select(Trade).where(
+                Trade.signal_ref == signal, Trade.source_id == row.source_id, Trade.external.is_(False),
+                Trade.status == "open", Trade.operator_gold_binding.is_not(None),
+            ))).scalar_one_or_none()
+        if trade is None:
+            return None
+        position, refusal = await self._find_position(trade.ticket)
+        if refusal is not None:
+            return refusal
+        ref = await self.resolver.get(trade.symbol)
+        side = trade.side
+        entry = float(position.price_open)
+        if is_be:
+            if pricing.stop_is_at_or_beyond_breakeven(side, entry, float(position.sl)):
+                return {"ok": True, "message": "Add-on stop is already at break-even or better."}
+            stop = pricing.breakeven_stop(ref, side, entry, buffer_points=int(self.settings.LADDER_BE_BUFFER_POINTS))
+            target = None
+        else:
+            levels = parse_uz_gold_post(f"{side.upper()} NOW {str(row.text or '').strip()}", quote=entry)
+            if levels.kind != "entry" or not (levels.sl or levels.sl_pips or levels.targets):
+                return _refuse("add-on protection reply could not be verified", stage="channel_profile")
+            stop = levels.sl
+            if levels.sl_pips:
+                stop = entry + (1 if side == "sell" else -1) * levels.sl_pips * ref.pip_size
+            target = levels.targets[0] if levels.targets else None
+        work = replace(ctx, signal_ref=signal, origin="uz_gold_management")
+        if is_be:
+            result = await request_gold_break_even(self, position, side, stop, work, ctx, notify=True)
+            if result.get("new_pending"):
+                self._notify("attention", GOLD_BE_PENDING, link=await self._permalink_for(ctx))
+            return result
+        return await self.modify_position(work, ticket=trade.ticket, sl=stop, tp=target,
+                                          reason="Verified channel reply to enrolled add-on")
+
+    async def _verified_manual_gold_tickets(self, positions: Iterable[Any]) -> set[int]:
+        manual = {int(p.ticket): p for p in positions if int(p.magic) == 0}
+        if not manual:
+            return set()
+        async with session_scope() as session:
+            adopted = (await session.execute(select(Trade.ticket, Trade.operator_gold_binding).where(
+                Trade.ticket.in_(manual), Trade.operator_gold_binding.is_not(None),
+            ))).all()
+        if not adopted:
+            return set()
+        account = await self.rpc.account_info()
+        return {ticket for ticket, binding in adopted if matches_manual_gold(manual[ticket], account, binding)}
+
+    async def _single_gold_capacity_error(self, ctx: RunContext, plan: _Plan) -> str | None:
+        """A second strategy position must be the add-on to the sole open parent."""
+        try:
+            positions = await self.rpc.positions_get()
+            orders = await self.rpc.orders_get()
+            if positions is None or orders is None:
+                return "open positions and pending orders could not be verified"
+            magic = int(self.settings.MAGIC_NUMBER)
+            adopted = await self._verified_manual_gold_tickets(positions)
+            owned = [p for p in positions if int(p.magic) == magic or int(p.ticket) in adopted]
+            if any(int(order.magic) == magic for order in orders):
+                return "a copied pending order is already using a position slot"
+            if not owned:
+                return None
+            if (ctx.origin == "uz_gold_addon" and len(owned) == 1
+                    and int(owned[0].ticket) == plan.gold_addon_parent_ticket):
+                return None
+            return "another copied position is open; a second position requires its linked add-on"
+        except Exception as exc:
+            log.warning("gold_position_slots_unavailable error=%s", type(exc).__name__)
+            return "open positions and pending orders could not be verified"
+
+    async def _mark_gold_addon_dispatched(self, ctx: RunContext) -> bool:
+        key = guards.parse_signal_ref(ctx.signal_ref)
+        if key is None or key[0] != ctx.source_id:
+            return False
+        async with session_scope() as session:
+            result = await session.execute(update(GoldAddonClaim).where(
+                GoldAddonClaim.source_id == key[0], GoldAddonClaim.message_id == key[1],
+                GoldAddonClaim.run_id == ctx.run_id, GoldAddonClaim.dispatched.is_(False),
+            ).values(dispatched=True))
+            return result.rowcount == 1
+
     async def _execute_plan(
         self, ctx: RunContext, plan: _Plan, *, reason: str
     ) -> dict[str, Any]:
@@ -4153,16 +4276,24 @@ class Executor:
                     break
                 continue
 
+            if plan.gold_single_position:
+                capacity_error = await self._single_gold_capacity_error(ctx, plan)
+                if capacity_error:
+                    return _refuse(capacity_error, stage="position_slots", plan=plan.summary())
             entry_error = (await self._uz_gold_entry_guard(ctx, plan) if ctx.origin == "uz_gold" else
                            await self._uz_gold_addon_guard(ctx, plan) if ctx.origin == "uz_gold_addon" else
                            await self._xauuad_entry_guard(ctx, plan.side))
             if entry_error:
+                if ctx.origin == "uz_gold_addon" and entry_error == "gold channel add-on refused: quote_outside_addon_zone":
+                    return _refuse(entry_error, stage="channel_profile", plan=plan.summary())
                 leg.refusal = entry_error
                 if ctx.origin in {"uz_gold", "uz_gold_addon"}:
                     for remaining in plan.legs[leg_index + 1:]:
                         remaining.refusal = "earlier leg failed verification; no further order was sent"
                     break
                 continue
+            if ctx.origin == "uz_gold_addon" and not await self._mark_gold_addon_dispatched(ctx):
+                return _refuse("add-on dispatch could not be reserved", stage="channel_profile")
             try:
                 leg.result = await self.send_order(request, ctx=ctx, expect_pending=plan.pending)
             except asyncio.CancelledError:
@@ -5477,6 +5608,8 @@ class Executor:
         position = rows[0]
         magic = int(self.settings.MAGIC_NUMBER)
         if int(position.magic) != magic:
+            if number in await self._verified_manual_gold_tickets((position,)):
+                return position, None
             return None, _refuse(
                 f"position #{number} on {position.symbol} carries magic {int(position.magic)}, "
                 f"not this system's {magic} — it belongs to another system or to the operator's "

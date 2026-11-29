@@ -1,0 +1,35 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark light" />
+    <title>LV Copytrader · Performance</title>
+    <!-- Keep the preference bootstrap identical to index.html for the shared CSP hash. -->
+    <script>
+      var storedTheme = null, storedLocale = null;
+      try {
+        storedTheme = localStorage.getItem('sp-theme');
+        storedLocale = localStorage.getItem('sp-locale');
+      } catch (e) {}
+      var t = (storedTheme === 'dark' || storedTheme === 'light' ? storedTheme : null) ||
+              (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      var languages = ['en', 'ru', 'uz'];
+      var requested = new URLSearchParams(location.search).get('lang');
+      var detected = (navigator.languages || [navigator.language || 'en'])
+        .map(function (value) { return value.toLowerCase().split('-')[0]; })
+        .find(function (value) { return languages.indexOf(value) >= 0; });
+      var l = (languages.indexOf(requested) >= 0 ? requested : null) ||
+              (languages.indexOf(storedLocale) >= 0 ? storedLocale : null) || detected || 'en';
+      document.documentElement.setAttribute('data-theme', t);
+      document.documentElement.setAttribute('lang', l);
+      try { localStorage.setItem('sp-locale', l); } catch (e) {}
+    </script>
+    <link rel="preload" as="fetch" href="/api/performance" crossorigin="anonymous" />
+    <link rel="icon" type="image/webp" sizes="96x96" href="/assets/brand/icon-web-459b2dba50.webp" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/performance.tsx"></script>
+  </body>
+</html>

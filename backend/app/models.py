@@ -88,6 +88,7 @@ class GoldAddonClaim(Base):
     source_id: Mapped[int] = mapped_column(nullable=False)
     message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     run_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    dispatched: Mapped[bool] = mapped_column(default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(default=utcnow, nullable=False)
 
     __table_args__ = (UniqueConstraint("source_id", "message_id", name="uq_gold_addon_post"),)
@@ -275,6 +276,7 @@ class Trade(Base):
     magic: Mapped[int] = mapped_column(nullable=False)
     comment: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     external: Mapped[bool] = mapped_column(default=False, nullable=False)
+    operator_gold_binding: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     split_index: Mapped[int] = mapped_column(default=0, nullable=False)
     split_count: Mapped[int] = mapped_column(default=1, nullable=False)
     unmanaged_tps: Mapped[list[Any]] = mapped_column(JSON, default=list, nullable=False)

@@ -375,6 +375,7 @@ export function History(props: HistoryPageProps): ReactElement {
       <header className="row row--wrap" style={HEAD}>
         <h1 style={TITLE}>{t('nav.history')}</h1>
         <span style={META}>{t('history.per_source')}</span>
+        <a className="btn btn--sm" href="/history/signals">{t('history.signals')}</a>
         <span className="badge badge--dim" title={t('history.source_column')}>
           {source ? source.title : t('app.none')}
         </span>

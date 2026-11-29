@@ -725,6 +725,7 @@ export const uz: Record<TranslationKey, string> = {
   "history.total_pl": "Jami foyda/zarar",
   "history.trades_count": "Bitimlar",
   "history.per_source": "Manbalar bo‘yicha",
+  "history.signals": "Signallar jurnali",
   "history.aggregates_title": "Umumlashtirilgan natijalar",
   "history.by_symbol": "Instrumentlar bo‘yicha",
   "history.wins": "Foydali",

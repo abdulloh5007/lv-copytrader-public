@@ -12,7 +12,9 @@ from sqlalchemy import or_, select
 from app.db import get_setting, session_scope, set_setting
 from app.models import Trade
 from app.trading.daily_simulation import NOTICE, continue_at_cap
+from app.trading.manual_gold import matches_manual_gold
 from app.trading.performance import TZ, utc_start
+from app.trading.lot_comparison import BALANCE_PREFIX
 from app.trading.symbols import server_time_offset
 from app.util.logging import get_logger
 
@@ -59,7 +61,8 @@ async def check_daily_goal(runtime, *, now: datetime | None = None) -> tuple[str
             if not isinstance(state, dict):
                 return UNAVAILABLE, None
             rows = (await session.execute(select(Trade).where(
-                Trade.magic == runtime.settings.MAGIC_NUMBER, Trade.external.is_(False),
+                or_(Trade.magic == runtime.settings.MAGIC_NUMBER, Trade.operator_gold_binding.is_not(None)),
+                Trade.external.is_(False),
                 Trade.signal_ref.is_not(None),
                 or_(Trade.status.in_(("open", "pending")), Trade.closed_at >= day_start),
             ))).scalars().all()
@@ -77,7 +80,8 @@ async def check_daily_goal(runtime, *, now: datetime | None = None) -> tuple[str
             tracked = {int(row.ticket): row for row in rows}
             live = [p for p in positions if int(p.ticket) in tracked and
                     tracked[int(p.ticket)].status == "open" and
-                    int(p.magic) == runtime.settings.MAGIC_NUMBER and
+                    (int(p.magic) == runtime.settings.MAGIC_NUMBER or
+                     matches_manual_gold(p, account, tracked[int(p.ticket)].operator_gold_binding)) and
                     p.symbol == tracked[int(p.ticket)].symbol and
                     int(p.type) == (0 if tracked[int(p.ticket)].side == "buy" else 1)]
             pending = [o for o in orders if int(o.ticket) in tracked and
@@ -94,6 +98,9 @@ async def check_daily_goal(runtime, *, now: datetime | None = None) -> tuple[str
                          "started_at": now.timestamp()}
                 async with session_scope() as session:
                     await set_setting(session, STATE_KEY, state)
+                    await set_setting(session, BALANCE_PREFIX + today.isoformat(), {
+                        "balance": balance, "currency": getattr(account, "currency", runtime.settings.PERFORMANCE_CURRENCY),
+                    })
             if not state["reached"]:
                 offset = await server_time_offset(runtime.rpc, runtime.resolver)
                 start = max(day_start.replace(tzinfo=UTC).timestamp(), float(state["started_at"])) + offset

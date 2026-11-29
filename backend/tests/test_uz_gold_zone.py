@@ -77,6 +77,7 @@ def test_conflicting_full_prices_or_instrument_are_rejected():
 
 def test_management_messages_do_not_become_new_entries():
     assert parse_uz_gold_post('B/u ga obqoying❗️', quote=4130).action == 'break_even_request'
+    assert parse_uz_gold_post('B/u da ushang iloji boricha bozor holati yaxshi emas', quote=None).action == 'break_even_request'
     assert parse_uz_gold_post('B/u da yoping narx entry zoneda', quote=4130).action == 'close_at_break_even_request'
     assert parse_uz_gold_post('b/u da save qildingiz dep o’ylayman', quote=4130).kind == 'ignored'
     assert parse_uz_gold_post('Hope you closed at b/u earlier', quote=4130).kind == 'ignored'

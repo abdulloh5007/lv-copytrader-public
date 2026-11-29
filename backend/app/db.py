@@ -425,8 +425,10 @@ def _ensure_sqlite_columns(sync_conn: Any) -> None:
     ``hold_channel_sl``.
     """
     _add_missing_columns(sync_conn, "trades", _TRADE_NEW_COLUMNS)
+    _add_missing_columns(sync_conn, "trades", (("operator_gold_binding", "JSON"),))
     _add_missing_columns(sync_conn, "ladder_outcomes", _LADDER_OUTCOME_NEW_COLUMNS)
     _add_missing_columns(sync_conn, "messages", _MESSAGE_NEW_COLUMNS)
+    _add_missing_columns(sync_conn, "gold_addon_claims", (("dispatched", "BOOLEAN NOT NULL DEFAULT 1"),))
     sync_conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_trade_public_history ON trades (magic, external, kind, status, closed_at)")
 
 

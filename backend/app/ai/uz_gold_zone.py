@@ -29,6 +29,7 @@ _BE_CLOSE = re.compile(
 _BE_NONCOMMAND = re.compile(r'\?|\b(?:not|never|dont|don.t|if|не|если|deb)\b', re.I)
 _BE_MOVE = re.compile(r'\b(?:obqoying|obqo[yʻ’\x27]ing|qoying|qo[yʻ’\x27]ing|'
                       r'перенесите|поставьте|move|set)\b', re.I)
+_BE_HOLD = re.compile(r'^\s*b\s*/\s*u\s*(?:da\s*)?ushl?ang\b', re.I)
 _PREVIOUS_TP_REFERENCE = re.compile(
     r'\b(?:(?:berilgan|oldingi|avvalgi)\s+)?tp\s*gacha\b|'
     r'\bдо\s+(?:(?:указанного|предыдущего|данного)\s+)?(?:тп|tp)\b', re.I,
@@ -211,7 +212,7 @@ def parse_uz_gold_post(text: str, *, quote: float | None, fallback_levels: bool 
     if _BE_MENTION.search(text):
         if _BE_CLOSE.search(text) and not _BE_NONCOMMAND.search(text):
             return GoldZonePost('management', action='close_at_break_even_request')
-        if ((_BE_MOVE.search(text) and not _BE_NONCOMMAND.search(text))
+        if (((_BE_MOVE.search(text) or _BE_HOLD.search(text)) and not _BE_NONCOMMAND.search(text))
                 or re.fullmatch(r'\s*b\s*/\s*u\s*[.!‼️❗️✅]*\s*', text, re.I)):
             return GoldZonePost('management', action='break_even_request')
         return GoldZonePost('ignored', action='break_even_mentioned')

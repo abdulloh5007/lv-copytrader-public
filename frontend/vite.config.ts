@@ -11,9 +11,9 @@ import react from '@vitejs/plugin-react';
  * standard-library URL only. The regex strips the leading slash that a file: URL
  * pathname carries in front of a Windows drive letter ("/C:/x" -> "C:/x").
  */
-const srcPath = decodeURIComponent(
-  new URL('./src', import.meta.url).pathname,
-).replace(/^\/([A-Za-z]:)/, '$1');
+const pathFrom = (path: string) => decodeURIComponent(new URL(path, import.meta.url).pathname)
+  .replace(/^\/([A-Za-z]:)/, '$1');
+const srcPath = pathFrom('./src');
 
 /** The FastAPI backend in dev. Everything the SPA talks to lives under /api. */
 const BACKEND_ORIGIN = 'http://localhost:8000';
@@ -33,6 +33,9 @@ export default defineConfig({
     sourcemap: false,
     assetsDir: 'assets',
     chunkSizeWarningLimit: 900,
+    rollupOptions: {
+      input: { dashboard: pathFrom('./index.html'), performance: pathFrom('./performance.html') },
+    },
   },
   server: {
     port: 5173,

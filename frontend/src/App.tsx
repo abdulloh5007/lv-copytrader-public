@@ -19,6 +19,7 @@ export { applyTheme, detectTheme, THEME_STORAGE_KEY } from './theme';
 
 const Cockpit = lazy(() => import('./pages/Cockpit'));
 const History = lazy(() => import('./pages/History'));
+const SignalJournal = lazy(() => import('./pages/SignalJournal'));
 const Positions = lazy(() => import('./pages/Positions'));
 const Settings = lazy(() => import('./pages/Settings'));
 const Waitlist = lazy(() => import('./pages/Waitlist'));
@@ -178,6 +179,7 @@ function AppShell(props: { auth: AuthGate }): ReactElement {
               <Route path="/" element={<Cockpit />} />
               <Route path="/positions" element={<Positions />} />
               <Route path="/history" element={<History />} />
+              <Route path="/history/signals" element={<SignalJournal />} />
               <Route path="/settings" element={<Settings />} />
               {/* Anything else is a typo or a stale bookmark: go to the cockpit. */}
               <Route path="*" element={<Navigate to="/" replace />} />

@@ -33,14 +33,15 @@ are inclusive and both are UTC, matching the timezone-naive UTC every column sto
 from __future__ import annotations
 
 from datetime import UTC, datetime, time as clock_time
-from typing import Annotated, Any, Final, Iterable, Sequence
+from typing import Annotated, Any, Final, Iterable, Literal, Sequence
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import ColumnElement, Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
+from app.config import settings
 from app.errors import SignalPilotError, to_http
 from app.models import Trade
 from app.schemas import (
@@ -58,6 +59,22 @@ __all__ = ["closed_at_expr", "list_trades", "read_aggregates", "router", "trade_
 log = get_logger(__name__)
 
 router = APIRouter(prefix="/api/history", tags=["history"])
+
+
+@router.get("/signals", summary="Private signal journal")
+async def get_signal_journal(session: Annotated[AsyncSession, Depends(get_session)],
+                             period: Literal["week", "month"] = "week") -> dict:
+    from app.trading.signal_journal import journal
+
+    return await journal(settings, session, period)
+
+
+@router.get("/signals/{row_id}/replay", summary="Compare 75- and 150-pip stops on historical quotes")
+async def get_signal_replay(row_id: int, request: Request,
+                            session: Annotated[AsyncSession, Depends(get_session)]) -> dict:
+    from app.trading.signal_journal import replay_signal
+
+    return await replay_signal(getattr(request.app.state, "runtime", None), session, row_id)
 
 #: The only `Trade.status` this module reports. A cancelled pending order never reached
 #: the market, so it carries no realized P/L and belongs in the orders view, not here.

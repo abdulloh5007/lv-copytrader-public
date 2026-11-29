@@ -30,7 +30,7 @@ def test_single_order_uses_configured_lot_and_seven_dollar_fallback():
     assert result.action == 'open'
     assert result.lots == (0.01,)
     assert result.stop == result.entry + 7
-    assert result.targets == (4145, 4125)
+    assert result.targets == (4145,)
     assert plan('60-65 sell zone', total_lots=0.005, order_count=1,
                 stop_distance=7).reason == 'invalid_single_leg_volume'
 
@@ -40,6 +40,11 @@ def test_single_order_keeps_a_valid_channel_stop():
                   order_count=1, stop_distance=7)
     assert result.action == 'open' and result.stop == 4170
     assert result.channel_stop_supplied
+
+
+def test_single_order_keeps_verified_tp1_if_tp2_has_a_typo():
+    result = plan('60-65 sell zone TP 45 TP 70', total_lots=0.01, order_count=1)
+    assert result.action == 'open' and result.targets == (4145,)
 
 
 def test_quote_and_signal_must_be_current_and_inside_zone():

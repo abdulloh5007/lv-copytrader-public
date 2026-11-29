@@ -32,7 +32,7 @@ def plan_gold_entry(
     order_count: int = 2, max_targets: int | None = 2,
     max_signal_age: float = 60.0, zone_tolerance: float = 0.0,
 ) -> GoldEntryPlan:
-    """Build a two-target plan only; all broker writes require separate gates.
+    """Build a one- or two-leg plan; all broker writes require separate gates.
 
     `stop_distance` is in gold price units, not account-currency risk. The
     requested stop is relative to the quote; a real broker fill can differ.
@@ -64,6 +64,8 @@ def plan_gold_entry(
         return GoldEntryPlan('reject', reason=post.reason or 'invalid_signal')
     ignored_levels = list(post.ignored_levels)
     targets = post.targets[:max_targets]
+    if order_count == 1:
+        targets = targets[:1] or ((post.verified_first_target,) if post.verified_first_target is not None else ())
     entry = ask if post.side == 'buy' else bid
     # Do not enter (even with tolerance) when the first target is already reached.
     first_target = targets[0] if targets else post.verified_first_target

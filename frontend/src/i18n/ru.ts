@@ -529,6 +529,7 @@ export const ru: Record<TranslationKey, string> = {
   'history.total_pl': 'Суммарный P/L',
   'history.trades_count': 'Сделок',
   'history.per_source': 'По источникам',
+  'history.signals': 'Журнал сигналов',
   'history.aggregates_title': 'Сводка',
   'history.by_symbol': 'По инструментам',
   'history.wins': 'Прибыльных',

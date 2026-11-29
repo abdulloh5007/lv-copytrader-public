@@ -530,6 +530,7 @@ export const en = {
   'history.total_pl': 'Total P/L',
   'history.trades_count': 'Trades',
   'history.per_source': 'Per source',
+  'history.signals': 'Signal journal',
   'history.aggregates_title': 'Aggregates',
   'history.by_symbol': 'By symbol',
   'history.wins': 'Wins',

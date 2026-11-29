@@ -1,0 +1,18 @@
+.signal-journal { max-width: 54rem; margin-inline: auto; }
+.signal-journal h1 { margin: 0; font-size: 1.35rem; }
+.signal-journal .btn { border-radius: 999px; }
+.signal-journal .btn[aria-pressed="true"] { background: var(--text); color: var(--bg); }
+.signal-journal__metrics, .signal-journal__facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: 1rem;
+  margin: 0;
+}
+.signal-journal dt, .signal-journal small, .signal-journal summary span { color: var(--text-dim); font-size: .8rem; }
+.signal-journal dd { margin: .25rem 0 0; overflow-wrap: anywhere; }
+.signal-journal__metrics dd { font-weight: 630; font-size: 1.1rem; }
+.signal-journal__row { border-radius: 1.05rem; }
+.signal-journal__row summary { cursor: pointer; padding-block: .2rem; }
+.signal-journal__row summary span { display: block; margin: .25rem 0 0 1rem; }
+.signal-journal__post { white-space: pre-wrap; overflow-wrap: anywhere; }
+.signal-journal__replay { margin-top: 1rem; }

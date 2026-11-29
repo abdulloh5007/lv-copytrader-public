@@ -9,6 +9,7 @@ from app.trading.daily_target import DailyGoal
 from app.trading.symbols import Quote, SymbolRef
 
 REWARD_RISK = 1.5
+DAILY_RISK_FRACTION = 2 / 3
 
 
 @dataclass(frozen=True)
@@ -38,8 +39,12 @@ def gold_size_error(ref: SymbolRef, quote: Quote, side: str, plan: GoldDaySize) 
     entry = quote.ask if side == "buy" else quote.bid
     risk = (entry - plan.stop) * sign * loss * plan.volume
     reward = (plan.take_profit - entry) * sign * gain * plan.volume
-    if risk <= 0 or risk > plan.max_loss + 1e-7 or reward + 1e-7 < risk * REWARD_RISK:
-        return "price no longer meets the daily sizing risk and reward limits"
+    if risk <= 0 or risk > plan.max_loss + 1e-7:
+        return "price no longer meets the daily sizing risk limit"
+    if reward <= 0:
+        return "price has reached or passed the take-profit"
+    if plan.fallback_target and reward + 1e-7 < risk * REWARD_RISK:
+        return "price no longer meets the fallback TP reward requirement"
     return guards.check_stops_level(ref, side, entry, plan.stop, plan.take_profit,
                                     quote.bid, quote.ask, pending=False)
 
@@ -56,7 +61,7 @@ def size_gold_for_day(
     sign = 1 if side == "buy" else -1
     entry = quote.ask if side == "buy" else quote.bid
     # A losing signal never increases the next position's risk budget.
-    max_loss = min(goal.target, goal.remaining) / REWARD_RISK
+    max_loss = min(goal.target, goal.remaining) * DAILY_RISK_FRACTION
     cushion = max(ref.point, quote.ask - quote.bid)
     fallback_stop = channel_stop is None
     fallback_target = not channel_targets
@@ -76,29 +81,22 @@ def size_gold_for_day(
     if round(max_steps * step, 8) < ref.volume_min:
         return None
 
-    if not channel_targets:
+    if fallback_target:
         volume = round(max_steps * step, 8)
         # Leave room for the threshold to close the order before the fallback TP.
         distance = max(risk_per_lot * REWARD_RISK / gain, goal.remaining / (volume * gain))
-        channel_targets = (entry + sign * (distance + ref.point),)
+        target = entry + sign * (distance + ref.point)
+    else:
+        target = channel_targets[0]
 
-    best = None
-    for target in channel_targets:
-        tp = pricing.round_stop_away(ref, target, side, "tp")
-        reward_per_lot = round((tp - entry) * sign, ref.digits) * gain
-        if reward_per_lot < risk_per_lot * REWARD_RISK - 1e-7:
-            continue
-        # Pick the smallest legal lot that can reach the goal. A closer TP can
-        # still be used for a smaller contribution when none can finish the day.
-        needed_steps = math.ceil(goal.remaining / (reward_per_lot * step) - 1e-9)
-        min_steps = math.ceil(ref.volume_min / step - 1e-9)
-        volume = round(min(max_steps, max(min_steps, needed_steps)) * step, 8)
-        plan = GoldDaySize(stop, tp, volume, max_loss, risk_per_lot * volume,
-                           reward_per_lot * volume, fallback_stop, fallback_target)
-        if gold_size_error(ref, quote, side, plan):
-            continue
-        if plan.take_profit_gain >= goal.remaining - 1e-7:
-            return plan
-        if best is None or plan.take_profit_gain > best.take_profit_gain:
-            best = plan
-    return best
+    tp = pricing.round_stop_away(ref, target, side, "tp")
+    reward_per_lot = round((tp - entry) * sign, ref.digits) * gain
+    if reward_per_lot <= 0:
+        return None
+    # TP1 can contribute only part of the daily goal. Size within the risk limit.
+    needed_steps = math.ceil(goal.remaining / (reward_per_lot * step) - 1e-9)
+    min_steps = math.ceil(ref.volume_min / step - 1e-9)
+    volume = round(min(max_steps, max(min_steps, needed_steps)) * step, 8)
+    plan = GoldDaySize(stop, tp, volume, max_loss, risk_per_lot * volume,
+                       reward_per_lot * volume, fallback_stop, fallback_target)
+    return None if gold_size_error(ref, quote, side, plan) else plan

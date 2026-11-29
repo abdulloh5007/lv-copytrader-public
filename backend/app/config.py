@@ -172,6 +172,7 @@ class Settings(BaseSettings):
     # --- sizing and margin -------------------------------------------------------------
     DEFAULT_RISK_PERCENT: float = Field(default=1.0, gt=0.0)
     PERFORMANCE_START_DATE: date | None = None
+    PERFORMANCE_TP75_START_DATE: date | None = None
     PERFORMANCE_CURRENCY: str = Field(default="USD", pattern=r"^[A-Z]{3}$")
     PERFORMANCE_PUBLIC: bool = False
     PERFORMANCE_TELEGRAM: bool = False

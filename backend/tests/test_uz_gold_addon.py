@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from app.ai.uz_gold_addon import addon_channel_stop, addon_price, is_addon_post
+from app.ai.uz_gold_addon import addon_channel_stop, addon_channel_target, addon_price, is_addon_post
 
 
 def test_only_unambiguous_addon_instructions_resolve_against_original_entry():
@@ -18,6 +18,8 @@ def test_only_unambiguous_addon_instructions_resolve_against_original_entry():
     assert addon_channel_stop('75dalivka 78 Sl', reference=3675) == 3678
     assert addon_channel_stop('75 dalivka SL 3678', reference=3675) == 3678
     assert addon_channel_stop('75 dalivka', reference=3675) is None
+    assert addon_channel_target('75 dalivka TP 3635 SL 3678', reference=3675) == 3635
+    assert addon_channel_stop('75 dalivka TP 3635 SL 3678', reference=3675) == 3678
 
 
 @pytest.mark.parametrize('text,side,expected_stop', [
@@ -109,6 +111,83 @@ async def test_small_account_opens_one_and_addon_once_per_signal(data_dir):
         second_ctx = replace(ctx, run_id='another', message_row_id=another.id, signal_ref=another.signal_ref)
     assert not (await executor.open_uz_gold_addon(second_ctx))['ok']
     assert len(broker.positions) == 2
+
+
+async def test_price_leaving_after_check_can_resume_only_the_reserved_addon(data_dir, monkeypatch):
+    from dataclasses import replace
+
+    executor, broker, runtime, ctx, _ = await seed_pair_and_addon(data_dir, small=True)
+    initial = len(broker.positions)
+    check = broker.m_order_check
+
+    def moved_during_check(request):
+        result = check(request)
+        broker.move('XAUUSDm', 2384.5)
+        return result
+
+    monkeypatch.setattr(broker, 'm_order_check', moved_during_check)
+    first = await executor.open_uz_gold_addon(ctx)
+    assert first['message'] == 'gold channel add-on refused: quote_outside_addon_zone'
+    assert len(broker.positions) == initial
+    monkeypatch.setattr(broker, 'm_order_check', check)
+    broker.move('XAUUSDm', 2380)
+    assert not (await executor.open_uz_gold_addon(replace(ctx, run_id='duplicate')))['ok']
+    assert (await executor.open_uz_gold_addon(ctx))['ok']
+    assert not (await executor.open_uz_gold_addon(ctx))['ok']
+    assert len(broker.positions) == 2
+
+
+async def test_single_position_policy_refuses_unrelated_primary(data_dir):
+    from dataclasses import replace
+    from app.db import session_scope
+    from app.models import Message
+
+    executor, broker, runtime, ctx, now = await seed_pair_and_addon(data_dir, small=True)
+    async with session_scope() as session:
+        post = Message(source_id=ctx.source_id, message_id=1003, kind='text', status='pending',
+                       text='81-78 buy zone TP 84', posted_at=now)
+        session.add(post)
+        await session.flush()
+        unrelated = replace(ctx, run_id='unrelated', message_row_id=post.id, signal_ref=post.signal_ref)
+    refused = await executor.open_uz_gold_signal(unrelated)
+    assert refused['stage'] == 'position_slots' and len(broker.positions) == 1
+
+
+@pytest.mark.parametrize("stop_changed", [False, True])
+async def test_linked_break_even_waits_then_protects_only_the_original_ticket(data_dir, stop_changed):
+    from dataclasses import replace
+    from app.db import get_setting, session_scope, set_setting
+    from app.models import Message
+    from app.trading.gold_break_even import PREFIX, run_once
+
+    executor, broker, runtime, ctx, now = await seed_pair_and_addon(
+        data_dir, small=True, first_text='81-78 sell zone TP 75')
+    ticket, position = next(iter(broker.positions.items()))
+    old_stop, target = position['sl'], position['tp']
+    account = broker.m_account_info()
+    async with session_scope() as session:
+        await set_setting(session, 'trading.account_binding', {k: account[k] for k in ('login', 'server')})
+        post = Message(source_id=ctx.source_id, message_id=1003, kind='text', status='pending',
+                       text='B/u da ushang iloji boricha bozor holati yaxshi emas', posted_at=now,
+                       reply_to_message_id=1001)
+        session.add(post)
+        await session.flush()
+        update = replace(ctx, run_id='break-even', message_row_id=post.id, signal_ref=post.signal_ref, origin='agent')
+    result = await executor.update_uz_gold_signal(update)
+    assert result['ok'] and result['pending_tickets'] == [ticket] and not result['updated']
+    await run_once(runtime)
+    assert position['sl'] == old_stop
+    if stop_changed:
+        position['sl'] = old_stop - 1
+    broker.move('XAUUSDm', 2378.5)
+    await run_once(runtime)
+    assert len(broker.positions) == 1 and position['tp'] == target
+    if stop_changed:
+        assert position['sl'] == old_stop - 1
+    else:
+        assert position['sl'] <= position['price_open']
+    async with session_scope() as session:
+        assert await get_setting(session, PREFIX + str(ticket)) is None
 
 
 async def test_small_account_fallback_target_is_one_to_one(data_dir):

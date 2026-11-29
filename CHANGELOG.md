@@ -7,13 +7,48 @@ private and public releases share the same version, with separate Git histories.
 
 ### Trading performance
 
+- Add a read-only $1,000 XAUUSD paper account driven by channel entries, with two
+  virtual orders, a 75-pip TP1, a 50-pip initial SL and a trailing second order.
+  Show both orders, their fills and fees, and separate daily results in the
+  performance scenario menu. Keep channel management out of the replay.
+- Run TP75 with and without channel add-ons as independent $1,000 simulations.
+  Label add-on fills and show their realized result in the add-on scenario.
+- Cover both TP75 scenarios, signal history and the gold parser in CI using test data.
+
+- Add a private signal journal with Telegram revisions, reasons for missed entries,
+  decision and MT5 timestamps, and a quote-only comparison of 75- and 150-pip stops.
+- Show weekly and monthly net results, average P&L, closed trade counts, and drawdown
+  observed in strategy equity samples from this release onwards.
+
+- Simplify the public performance page and add spring transitions for period, week,
+  and date selection with reduced-motion support.
+- Make the active segment easier to distinguish and show a daily note with
+  profit-target status and aggregate simulated results when available.
+- Compare closed positions with their broker SL/TP, announced channel targets,
+  linked text instructions and quote extremes through the Tashkent trading day.
+- Compare recorded 0.01-lot gold entries with a hypothetical 0.02-lot entry at the
+  same price using a 75-pip SL and a 20% target based on the day's opening balance.
+  Apply prior simulated losses to the remaining goal. Show entry, SL, TP and exit
+  on expandable M5 candlesticks built from the same executable MT5 quotes.
+- Give actual trades and the 0.02-lot scenario separate calendar views with
+  independent weekly and monthly totals.
+- Put the lot switch next to the result and the period switch inside the calendar.
+  Label BUY/SELL on the entry candle and connect the entry and exit arrows.
+- Serve a standalone performance page, preload its public summary and load chart
+  code and shared daily candle data only when a trade is expanded.
+- Show one-minute candles with drag, wheel and pinch navigation and a two-decimal
+  price scale. Disable weekend dates unless the calendar records trades that day.
+- Show the elapsed time from entry to TP or SL in closed 0.02-lot simulations.
 - Add a shareable read-only calendar with weekly and monthly P&L, day details,
   three intensity levels and optional weekly and monthly Telegram documents.
 - Add an opt-in daily profit threshold that blocks copied entries until the next
   Tashkent day and requests closure of verified strategy exposure at the threshold.
   Allow scheduling its first day and keep the threshold separate from the operator's trading switch.
 - Add optional dynamic gold sizing from the remaining daily profit goal, verified
-  channel protection, broker lot increments, margin and a minimum 1:1.5 risk/reward ratio.
+  channel protection, broker lot increments and margin. Apply 1:1.5 only to the
+  generated TP when the channel does not supply one.
+- Use the verified channel TP1 for single gold positions, including daily sizing,
+  even when that target contributes only part of the daily goal.
 - After hitting the daily goal, continue classifying channel posts and track protected
   simulated gold positions in a separate journal using broker bid and ask history.
 - Include estimated simulation P&L in private performance reports and test TP,
@@ -25,6 +60,8 @@ private and public releases share the same version, with separate Git histories.
 
 ### Gold-channel signal corrections
 
+- Treat a linked request to hold at break-even as a protective stop adjustment,
+  and wait for an admissible market price without discarding the existing stop.
 - Distinguish a request to close at break-even from a request to move SL or a
   retrospective comment, and verify a close target across a deleted repost.
 - Instruct the channel reviewer to retain evidence distinguishing break-even
@@ -51,6 +88,10 @@ private and public releases share the same version, with separate Git histories.
 
 ### Small-account gold signals
 
+- Keep one primary position and allow a second only for its verified add-on.
+- Use explicit add-on SL and TP and safely recheck a moved quote before dispatch.
+- Allow the operator to enroll one verified manual add-on for linked protection
+  updates and daily-target monitoring by its exact broker identity.
 - Add an opt-in small-account mode for one 0.01-lot gold entry, the channel's
   first target or a fallback 1R target, and a seven-dollar fallback stop.
 - Limit linked add-ons to one 0.01-lot position per signal, independently

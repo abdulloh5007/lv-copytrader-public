@@ -41,7 +41,8 @@ async def calendar_data(config, start: date, end: date, *, today: date) -> dict:
             Trade.opened_at, Trade.closed_at, Trade.profit, Trade.close_cause, Trade.status,
         ).where(
             Trade.kind == "position", Trade.external.is_(False),
-            Trade.magic == config.MAGIC_NUMBER, Trade.signal_ref.is_not(None),
+            or_(Trade.magic == config.MAGIC_NUMBER, Trade.operator_gold_binding.is_not(None)),
+            Trade.signal_ref.is_not(None),
             or_((Trade.opened_at >= start_at) & (Trade.opened_at < end_at),
                 (Trade.closed_at >= start_at) & (Trade.closed_at < end_at)),
         ))).all()
@@ -70,6 +71,7 @@ async def calendar_data(config, start: date, end: date, *, today: date) -> dict:
             "date": day.isoformat(), "net": float(net), "positions": len(positions), "opened": opened.get(day, 0),
             "wins": sum(amount > 0 for amount in amounts), "losses": sum(amount < 0 for amount in amounts),
             "stops": sum(cause == "sl" for _, cause in positions), "unknown": missing,
+            "goal_reached": any(cause == "daily_target" for _, cause in positions),
             "weekend": day.weekday() >= 5, "state": state,
         })
     for state in ("win", "loss"):
@@ -130,7 +132,53 @@ def report_html(period: str, data: dict, currency: str, simulation: list[dict] |
             f'{paper_section}</html>').encode()
 
 
+async def public_snapshot(config, today: date) -> dict:
+    from app.trading.daily_simulation import period_totals
+    from app.trading.daily_target import STATE_KEY
+    from app.trading.exit_review import public_reviews
+    from app.trading.lot_comparison import public_days
+    from app.trading.tp75_simulation import public_days as tp75_days
+
+    week, month = week_start(today), month_start(today)
+    visible_start = min(week, month)
+    first = max(visible_start, config.PERFORMANCE_START_DATE or visible_start)
+    estimates = await period_totals(first.isoformat(), (today + timedelta(days=1)).isoformat())
+    paper = {row["date"]: row for row in estimates if row["currency"] == config.PERFORMANCE_CURRENCY}
+    reviews = await public_reviews(first.isoformat(), today.isoformat())
+    comparisons = await public_days(first, today)
+    tp75_start, tp75 = await tp75_days(first, today)
+    tp75_addons_start, tp75_addons = await tp75_days(first, today, include_addons=True)
+    async with session_scope() as session:
+        current_goal = await get_setting(session, STATE_KEY, {})
+    reached_day = current_goal.get("date") if isinstance(current_goal, dict) and current_goal.get("reached") else None
+    periods = {
+        "week": await calendar_data(config, week, week + timedelta(days=7), today=today),
+        "month": await calendar_data(config, month, next_month(month), today=today),
+    }
+    for period in periods.values():
+        for day in period["days"]:
+            if day["state"] in ("untracked", "future"):
+                continue
+            estimate = paper.get(day["date"])
+            day["goal_reached"] = day["goal_reached"] or day["date"] == reached_day or estimate is not None
+            if estimate is not None:
+                day["simulation"] = {"gross": round(estimate["gross"], 2),
+                                     "closed": estimate["closed"], "open": estimate["open"]}
+            if day["date"] in reviews:
+                day["reviews"] = reviews[day["date"]]
+            if day["date"] in comparisons:
+                day["comparison"] = comparisons[day["date"]]
+            if day["date"] in tp75:
+                day["tp75"] = tp75[day["date"]]
+            if day["date"] in tp75_addons:
+                day["tp75_addons"] = tp75_addons[day["date"]]
+    return {"today": today.isoformat(), "currency": config.PERFORMANCE_CURRENCY, "timezone": TZ.key,
+            "tp75_start": tp75_start, "tp75_addons_start": tp75_addons_start, **periods}
+
+
 async def run_performance(runtime, app_state) -> None:
+    from app.trading.signal_journal import sample_equity
+
     config = runtime.settings
     while True:
         try:
@@ -138,11 +186,7 @@ async def run_performance(runtime, app_state) -> None:
             today = now.date()
             week, month = week_start(today), month_start(today)
             if config.PERFORMANCE_PUBLIC:
-                app_state.performance_snapshot = {
-                    "today": today.isoformat(), "currency": config.PERFORMANCE_CURRENCY, "timezone": TZ.key,
-                    "week": await calendar_data(config, week, week + timedelta(days=7), today=today),
-                    "month": await calendar_data(config, month, next_month(month), today=today),
-                }
+                app_state.performance_snapshot = await public_snapshot(config, today)
             if config.PERFORMANCE_TELEGRAM and now.hour >= 8:
                 for name, start, end in (("week", week - timedelta(days=7), week),
                                          ("month", month_start(month - timedelta(days=1)), month)):
@@ -160,4 +204,8 @@ async def run_performance(runtime, app_state) -> None:
                             key, name, data, report_html(name, data, config.PERFORMANCE_CURRENCY, simulation))
         except Exception:
             log.exception("performance_refresh_failed")
+        try:
+            await sample_equity(runtime, datetime.now(UTC))
+        except Exception:
+            log.exception("performance_equity_sample_failed")
         await asyncio.sleep(60)
