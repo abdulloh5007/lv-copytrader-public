@@ -474,13 +474,17 @@
 .performance__chart-values { padding-inline: .9rem; }
 .performance__chart-controls { display: flex; justify-content: center; gap: .4rem; padding: .35rem .75rem .65rem; }
 .performance__chart-controls button {
+  display: grid;
+  place-items: center;
   min-width: 2.65rem;
   min-height: 2.65rem;
+  padding: 0;
   border: 1px solid var(--border);
   border-radius: 999px;
   background: var(--surface-2);
   font-size: 1rem;
   line-height: 1;
+  text-align: center;
 }
 .performance__chart-controls button:disabled { opacity: .45; cursor: default; }
 

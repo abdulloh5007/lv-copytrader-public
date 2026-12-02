@@ -1963,11 +1963,11 @@ class Executor:
         conflicting, missing, deleted, distant or stale prior signals are not
         guessed. The exact same resolution is repeated before each broker leg.
         """
-        from app.ai.uz_gold_zone import (entry_identity, parse_uz_gold_post,
+        from app.ai.uz_gold_zone import (entry_identity, is_explicit_reentry, parse_uz_gold_post,
                                          references_previous_targets, target_count)
         text = str(row.text or "")
         identity = entry_identity(text)
-        if (not identity or row.reply_to_message_id is not None or target_count(text)
+        if (not identity or row.reply_to_message_id is not None or target_count(text) or is_explicit_reentry(text)
                 or (semantic_context_checked and semantic_source_id is None)
                 or (semantic_source_id is None and not references_previous_targets(text))
                 or row.posted_at is None):

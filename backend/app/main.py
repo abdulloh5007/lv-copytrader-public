@@ -73,6 +73,7 @@ from app.trading.gold_break_even import watch as watch_gold_break_even
 from app.trading.guards import SlWatchdog
 from app.trading.lot_comparison import public_chart as comparison_chart, watch as watch_lot_comparison
 from app.trading.tp75_simulation import public_chart as tp75_chart, watch as watch_tp75_simulation
+from app.trading.tp75_simulation import watch_classic as watch_tp200_simulation
 from app.trading.performance import TZ, run_performance
 from app.trading.quote_cache import run_quote_cache
 from app.trading.reconcile import reconcile
@@ -669,6 +670,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             if settings.PERFORMANCE_PUBLIC:
                 runtime.tasks["lot_comparison"] = asyncio.create_task(watch_lot_comparison(runtime))
                 runtime.tasks["tp75_simulation"] = asyncio.create_task(watch_tp75_simulation(runtime))
+                runtime.tasks["tp200_simulation"] = asyncio.create_task(watch_tp200_simulation(runtime))
         if runtime is not None and settings.DAILY_PROFIT_TARGET_PERCENT:
             runtime.tasks["daily_target"] = asyncio.create_task(monitor_daily_target(runtime))
         if runtime is not None:
@@ -1018,9 +1020,11 @@ def create_app() -> FastAPI:
         if not settings.PERFORMANCE_PUBLIC or not settings.PERFORMANCE_START_DATE:
             return _error_response(404, "not_found", "Performance has not been shared")
         if chart is not None:
-            if scenario in ("comparison", "tp75", "tp75_addons") and settings.PERFORMANCE_START_DATE <= chart <= datetime.now(TZ).date():
+            if scenario in ("comparison", "tp75", "tp75_addons", "tp200") and (
+                scenario == "tp200" or settings.PERFORMANCE_START_DATE <= chart
+            ) and chart <= datetime.now(TZ).date():
                 candles = (await comparison_chart(chart) if scenario == "comparison"
-                           else await tp75_chart(chart, include_addons=scenario == "tp75_addons"))
+                           else await tp75_chart(chart, include_addons=scenario == "tp75_addons", classic=scenario == "tp200"))
                 if candles is not None:
                     return JSONResponse(candles)
             return _error_response(404, "not_found", "No chart for this day")

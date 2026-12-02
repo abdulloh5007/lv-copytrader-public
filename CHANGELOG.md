@@ -7,12 +7,97 @@ private and public releases share the same version, with separate Git histories.
 
 ### Trading performance
 
+- Add a separate X Trading TP200 simulation with two fixed 0.10-lot orders,
+  a 100-pip stop, TP1 at 200 pips, and a trailing runner. Include re-entries
+  and a 14-day historical view. Carry open positions through day boundaries
+  without a daily profit or loss limit.
+- Replay linked channel close-at-break-even requests in TP200 at the first
+  available Bid/Ask after receipt. Verify matching zones for a deleted and
+  quickly reposted signal, and rebuild the historical report from saved ticks.
+
+- Add a separate Magdag Invest paper service with TP75 and a local dashboard,
+  an independent balance and journal, and a channel review agent.
+- Receive new Telegram posts, edits and deletions through an independent
+  observer session. Discard pending entries when their source post is deleted.
+- Accept Magdag Invest's short market commands, link follow-up zones to the
+  original signal and label razgon and full-margin trades in TP75 results.
+- Ask AI to classify Magdag's BUY/SEL NOW with a price range and verify the
+  direction and range against the post before opening a paper position.
+- Diagnose delayed Telethon events with native reconnect and difference logs,
+  post receipt and storage timings, AI timings, and entry or call outcomes.
+  Keep the observer on push and native catch-up.
+- Replay the two missed November 30 SELL signals from observed receipt on MT5
+  ticks, with minute candles and entry and exit markers in the private report.
+- Show both reviewed Magdag signals on its live page with their historical
+  outcomes and a link to the full replay.
+- Mark recovered paper fills in the Magdag journal, show their original fill
+  times, and avoid duplicating the entry in the historical review preview.
+- Match the simulation candle chart to Performance, show 50 one-minute candles
+  for Magdag's recovered sell, and preserve open stop details across refreshes.
+- Start the channel drawer animation immediately, move the edge button with the
+  panel, and support swiping right to close on touch screens.
+- Ring the configured Telegram account for Magdag live announcements and accept
+  a manually relayed signal into the paper account.
+- Remove the Magdag live call cooldown, keep one call per post, and recognize
+  messages announcing that a BUY or SELL entry was given on the stream.
+- Recognize Magdag's “Efir yondi” and “Efirga kiramiz yangiligim bor”
+  invitations and priced signals that confirm a live entry on a separate line.
+- Require a GPT-6.1 Terra decision for every fresh Magdag live-call alert.
+  Cancel reviews for deleted posts.
+- Open the simulation dashboard immediately after signing in and preserve links
+  to specific channels and replays.
+- Show separate historical TP75 replays with daily balances, order fills and skipped
+  signals. Compare publication and edit timing on the same MT5 ticks.
+- Track X Trading paper limits from verified signal zones, replace pending orders on edits
+  and record the first target or stop reached after a timestamped fill.
+- Align the simulation dashboard and login with the shared LV design tokens, rounded
+  Performance panels, and mode menu.
+- Open the simulation at a channel picker, with unread activity badges and a quick
+  channel drawer. Add independent TP75 tracking and agents for Nazirov FX.
+- Add the November 9–29 Nazirov FX replay with a text-only comparison, verified
+  MT5 screenshots, and a two-limit TP75 scenario.
+- Add a separate Premium Scalp TP75 account and monthly replay. Anchor shorthand
+  gold entry zones to the first available MT5 quote.
+- Treat Premium Scalp BUY and SELL commands and single-price calls as market entries.
+  Wait for the price only when a range is supplied.
+- Add the October Premium Scalp replay with reviewed signals. Keep all 31 days
+  visible when an archived month ends at midnight.
+- Add the October–November Gold Trader Sunny replay and support two-month runs
+  with a channel configuration separate from live simulation.
+- Add separate October and November Magdag Invest TP75 replays, each starting
+  at $1,000, with reviewed market commands and entry zones.
+- Show archive days and simulated entries in chronological order. Label daily
+  results, closing balances and win counts, and reconcile rounding in the entry journal.
+- Disconnect Nazirov FX and Premium Scalp from live simulation and retire their dashboard replays.
+- Replay pending X Trading entries at the zone edge in the main Performance TP75
+  modes, keeping each scenario's own stop, target and position sizes.
+- Open both TP75 orders at the same price and time. The first takes 75 pips
+  and the second moves to break-even and trails after TP1.
+- Pause TP75 entries only once realized net profit reaches the daily goal.
+  Recalculate the next equal pair and TP1 from the remaining target while the
+  day is profitable, including after a reduced pair stops out. At breakeven or
+  below, use the opening lot size and standard 75-pip TP1. Regression tests
+  cover both cases.
+- Continue X Trading TP75 simulations after two full stops, with or without
+  add-ons. Keep the stops in the report and allow subsequent entries under
+  the standard sizing and daily profit rules.
+- Send X Trading zone entries written as `reentry sell` or `reentry buy` to the
+  AI for classification. Include re-entries only in the TP75 mode with add-ons
+  and replay edits as one signal. Keep the stopped trade's targets out of a
+  standalone re-entry.
+- Centre the zoom and reset symbols on Performance charts. Serve its public HTML
+  alongside the frontend assets so layout fixes can ship without restarting trading.
+- Require an empty MT5 account and idle signal execution before restarting the
+  owner's app for an update.
+
 - Add a read-only $1,000 XAUUSD paper account driven by channel entries, with two
   virtual orders, a 75-pip TP1, a 50-pip initial SL and a trailing second order.
   Show both orders, their fills and fees, and separate daily results in the
   performance scenario menu. Keep channel management out of the replay.
 - Run TP75 with and without channel add-ons as independent $1,000 simulations.
   Label add-on fills and show their realized result in the add-on scenario.
+- Size both TP75 legs equally so that each is worth at least half the daily goal
+  at 75 pips. Realize the first leg and keep the second open with its trailing stop.
 - Cover both TP75 scenarios, signal history and the gold parser in CI using test data.
 
 - Add a private signal journal with Telegram revisions, reasons for missed entries,
@@ -240,6 +325,7 @@ private and public releases share the same version, with separate Git histories.
 
 ### Dependency security
 
+- Update React Router to 7.18.7 to clear the frontend dependency audit.
 - Updated pyasn1 to 0.6.5 to address four ASN.1 decoding vulnerabilities.
 
 ### Telegram notification widgets

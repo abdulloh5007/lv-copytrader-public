@@ -315,6 +315,7 @@ class _ScriptedProvider:
         self.calls.append(
             {
                 "system": system,
+                "messages": messages,
                 "tools": list(tools),
                 "max_tokens": max_tokens,
                 "model": model,

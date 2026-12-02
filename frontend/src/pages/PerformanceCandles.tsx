@@ -9,7 +9,7 @@ export type ComparisonTrade = {
 };
 
 type Props = {
-  day: string; scenario?: "tp75" | "tp75_addons"; trade: ComparisonTrade; heading: string; enter: string; exit: string;
+  day: string; scenario?: "tp75" | "tp75_addons" | "tp200"; trade: ComparisonTrade; heading: string; enter: string; exit: string;
   loading: string; noQuotes: string; price: Intl.NumberFormat; time: Intl.DateTimeFormat;
   zoomIn: string; zoomOut: string; reset: string;
 };

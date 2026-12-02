@@ -1731,7 +1731,12 @@ async def test_ambiguous_reentry_instruction_does_not_disable_trading(data_dir):
     assert not broker.positions
 
 
-async def test_explicit_reentry_runs_through_one_check_and_broker_simulation(data_dir):
+@pytest.mark.parametrize(('text', 'verdict'), [
+    ('65-70 sell reentry', 'yes'),
+    ('65-70 reentry sell\n\nTP 45\nTP 25', 'yes'),
+    ('65-70 reentry sell\n\nTP 45\nTP 25', 'no'),
+])
+async def test_explicit_reentry_runs_through_one_check_and_broker_simulation(data_dir, text, verdict):
     from app.db import session_scope, set_setting
     from app.models import Source
     from tests.test_executor import _build
@@ -1743,13 +1748,19 @@ async def test_explicit_reentry_runs_through_one_check_and_broker_simulation(dat
         await set_setting(session, 'ingest.research_only_chat_id', chat_id)
         await set_setting(session, 'trading.uz_gold_policy', {'enabled': True, 'total_lots': .2,
                           'stop_distance': 15.0, 'entry_wait_seconds': 300, 'zone_tolerance': 2})
-    provider = _ScriptedProvider('yes')
+    provider = _ScriptedProvider(verdict)
     _install_provider(runtime, provider)
-    broker.move('XAUUSDm', 3882)
-    _, row_id = await _seed('80-85 sell reentry', message_id=12112)
+    broker.move('XAUUSDm', 3667)
+    _, row_id = await _seed(text, message_id=12112)
     result = await _drive(runtime, provider, row_id)
+    call, = provider.calls
+    assert call['messages'][0]['content'][0]['text'] == text
+    assert call['tools'] == []
+    if verdict == 'no':
+        assert result['decision'] == 'ignored' and not broker.positions
+        return
     assert result['decision'] == 'acted', repr(result)
-    assert len(provider.calls) == 1 and len(broker.positions) == 2
+    assert len(broker.positions) == 2
     assert all(p['type'] == 1 and p['volume'] == .1 and p['sl'] > p['price_open']
                for p in broker.positions.values())
 
@@ -2075,6 +2086,8 @@ async def test_expired_previous_signal_is_not_used_as_target(data_dir):
     ('25-30 sell, continue toward the earlier targets', 'yes 8400',
      'Gold sell now 3605-10 TP 3585 TP 3565', [3565, 3585]),
     ('25-30 sell, новая самостоятельная сделка', 'yes none',
+     'Gold sell now 3605-10 TP 3585 TP 3565', None),
+    ('25-30 reentry sell', 'yes 8400',
      'Gold sell now 3605-10 TP 3585 TP 3565', None),
     ('25-30 sell, не используем старые цели до TP', 'yes none',
      'Gold sell now 3605-10 TP 3585 TP 3565', None),

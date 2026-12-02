@@ -137,7 +137,7 @@ async def public_snapshot(config, today: date) -> dict:
     from app.trading.daily_target import STATE_KEY
     from app.trading.exit_review import public_reviews
     from app.trading.lot_comparison import public_days
-    from app.trading.tp75_simulation import public_days as tp75_days
+    from app.trading.tp75_simulation import CLASSIC_CONTROL, CLASSIC_HISTORY_DAYS, public_days as tp75_days
 
     week, month = week_start(today), month_start(today)
     visible_start = min(week, month)
@@ -150,13 +150,19 @@ async def public_snapshot(config, today: date) -> dict:
     tp75_addons_start, tp75_addons = await tp75_days(first, today, include_addons=True)
     async with session_scope() as session:
         current_goal = await get_setting(session, STATE_KEY, {})
+        classic_control = await get_setting(session, CLASSIC_CONTROL, {})
     reached_day = current_goal.get("date") if isinstance(current_goal, dict) and current_goal.get("reached") else None
     periods = {
         "week": await calendar_data(config, week, week + timedelta(days=7), today=today),
         "month": await calendar_data(config, month, next_month(month), today=today),
     }
+    classic_start = date.fromisoformat(classic_control["start"]) if classic_control else today - timedelta(days=CLASSIC_HISTORY_DAYS)
+    classic_end = classic_start + timedelta(days=CLASSIC_HISTORY_DAYS)
+    _, classic = await tp75_days(min(classic_start, visible_start), today, classic=True)
     for period in periods.values():
         for day in period["days"]:
+            if day["date"] in classic:
+                day["tp200"] = classic[day["date"]]
             if day["state"] in ("untracked", "future"):
                 continue
             estimate = paper.get(day["date"])
@@ -172,8 +178,20 @@ async def public_snapshot(config, today: date) -> dict:
                 day["tp75"] = tp75[day["date"]]
             if day["date"] in tp75_addons:
                 day["tp75_addons"] = tp75_addons[day["date"]]
+    history = {"start": classic_start.isoformat(), "end": (classic_end - timedelta(days=1)).isoformat(),
+               "days": [], "net": 0, "active_days": 0, "win_days": 0, "loss_days": 0, "unknown": 0}
+    for offset in range(CLASSIC_HISTORY_DAYS):
+        day = classic_start + timedelta(days=offset)
+        key = day.isoformat()
+        item = {"date": key, "net": 0, "positions": 0, "opened": 0, "wins": 0, "losses": 0,
+                "stops": 0, "unknown": 0, "weekend": day.weekday() >= 5, "state": "idle"}
+        if key in classic:
+            item["tp200"] = classic[key]
+        history["days"].append(item)
     return {"today": today.isoformat(), "currency": config.PERFORMANCE_CURRENCY, "timezone": TZ.key,
-            "tp75_start": tp75_start, "tp75_addons_start": tp75_addons_start, **periods}
+            "tp75_start": tp75_start, "tp75_addons_start": tp75_addons_start,
+            "tp200_start": classic_start.isoformat(), "tp200_through": classic_control.get("day"),
+            "tp200_history": history, **periods}
 
 
 async def run_performance(runtime, app_state) -> None:

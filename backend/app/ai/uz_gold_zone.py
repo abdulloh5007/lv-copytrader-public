@@ -46,7 +46,8 @@ _LEVEL = (r'(?:TP\s*[:=]?\s*\d{1,6}(?:\.\d+)?|'
           r'SL\s*[:=]?\s*(?:\d+(?:\.\d+)?\s*PIPS?|\d{3,6}(?:\.\d+)?))')
 _EXPLICIT_REENTRY = re.compile(
     r"^\s*(?P<zone>\d{1,5}\s*[-–—]\s*\d{1,5})\s*"
-    r"(?P<side>BUY|SELL|SEL)\s+RE\s*-?\s*ENTRY"
+    r"(?:(?P<side_before>BUY|SELL|SEL)\s+RE\s*-?\s*ENTRY|"
+    r"RE\s*-?\s*ENTRY\s+(?P<side_after>BUY|SELL|SEL))"
     r"(?P<levels>(?:\s+" + _LEVEL + r"){0,4})\s*[.!‼️✅]*\s*$", re.I
 )
 _MARKET_NOW = re.compile(
@@ -121,6 +122,10 @@ def target_count(text: str) -> int:
     return len(_TARGET.findall(text or ""))
 
 
+def is_explicit_reentry(text: str) -> bool:
+    return _EXPLICIT_REENTRY.fullmatch(text or '') is not None
+
+
 def references_previous_targets(text: str) -> bool:
     """Recognize an explicit reference, without inventing a target price."""
     return bool(_PREVIOUS_TP_REFERENCE.search(text or ''))
@@ -157,7 +162,8 @@ def entry_identity(text: str) -> tuple[str, str | None, str | None] | None:
     if reentry:
         zone = _RANGE.search(reentry.group("zone"))
         assert zone is not None
-        return ("buy" if reentry.group("side").lower() == "buy" else "sell", zone.group(1), zone.group(2))
+        side = reentry.group("side_before") or reentry.group("side_after")
+        return ("buy" if side.lower() == "buy" else "sell", zone.group(1), zone.group(2))
     if _BE_MENTION.search(text) or re.search(r'\byop|\bre\s*-?\s*entry\b|\brentery\b', text, re.I):
         return None
     market = _MARKET_NOW.fullmatch(text)
@@ -220,7 +226,8 @@ def parse_uz_gold_post(text: str, *, quote: float | None, fallback_levels: bool 
         return GoldZonePost('management', action='close_request')
     reentry = _EXPLICIT_REENTRY.fullmatch(text)
     if reentry:
-        normalized = f"{reentry.group('zone')} {reentry.group('side')} zone{reentry.group('levels')}"
+        side = reentry.group("side_before") or reentry.group("side_after")
+        normalized = f"{reentry.group('zone')} {side} zone{reentry.group('levels')}"
         return parse_uz_gold_post(normalized, quote=quote, fallback_levels=fallback_levels)
     if re.search(r'\bre\s*-?\s*entry\b|\brentery\b', lower):
         return GoldZonePost('management', action='reentry_request')

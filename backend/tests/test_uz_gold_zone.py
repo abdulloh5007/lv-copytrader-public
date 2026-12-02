@@ -279,7 +279,12 @@ def test_explicit_reentry_is_entry_but_ambiguous_or_management_is_not():
     post = parse_uz_gold_post('80-85 sell reentry', quote=3881)
     assert (post.kind, post.side, post.zone) == ('entry', 'sell', (3880, 3885))
     assert entry_identity('80-85 sell reentry') == ('sell', '80', '85')
-    for text in ('80-85 reentry', '80-85 sell reentry?', 'BTC 80-85 sell reentry',
+    text = '65-70 reentry sell\n\nTP 45\nTP 25'
+    post = parse_uz_gold_post(text, quote=3667)
+    assert (post.kind, post.side, post.zone, post.targets) == ('entry', 'sell', (3665, 3670), (3645, 3625))
+    assert entry_identity(text) == ('sell', '65', '70')
+    assert entry_identity('65-70 re-entry buy') == ('buy', '65', '70')
+    for text in ('80-85 reentry', '80-85 sell reentry?', '80-85 reentry sell?', 'BTC 80-85 sell reentry',
                  '80-85 sell reentry or buy', 'Stop urdi reentry beraman'):
         assert entry_identity(text) is None
         assert parse_uz_gold_post(text, quote=3881).kind != 'entry'
