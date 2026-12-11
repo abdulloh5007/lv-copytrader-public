@@ -16,6 +16,9 @@ _RANGE = re.compile(r'(?<!\d)(\d{1,5})\s*[-–—]\s*(\d{1,5})(?!\d)')
 _TARGET = re.compile(r'\bTP\s*[:=]?\s*(\d{1,6}(?:\.\d+)?)\b', re.I)
 _SL_PIPS = re.compile(r'\bSL\s*[:=]?\s*(\d+(?:\.\d+)?)\s*PIPS?\b', re.I)
 _SL = re.compile(r'\bSL\s*[:=]?\s*(\d{3,6}(?:\.\d+)?)\b', re.I)
+_SHORT_SL = re.compile(r'\bSL\s*[:=]?\s*(\d{1,2})\b(?![.,]\d)', re.I)
+_PROTECTION_WORD = re.compile(r'\b(?:селл?|бай|тп|сл)\b', re.I)
+_PROTECTION_WORDS = {'сел': 'SELL', 'селл': 'SELL', 'бай': 'BUY', 'тп': 'TP', 'сл': 'SL'}
 _REENTRY_ANNOUNCEMENT = re.compile(
     r'^\s*stop\s+urdi\s*[,!.!‼️❗️✅]*\s*re\s*-?\s*entry\s+beraman\s*[,!.!‼️❗️✅]*\s*$',
     re.I,
@@ -42,6 +45,7 @@ CORRECTION_RETRY_REASONS = frozenset({
     'gold channel side or split no longer matches the verified signal',
     'gold channel entry refused: targets_changed_before_order',
 })
+GOLD_AI_SERVICE_ERROR = 'AI service failed during signal verification. No broker order was sent.'
 _LEVEL = (r'(?:TP\s*[:=]?\s*\d{1,6}(?:\.\d+)?|'
           r'SL\s*[:=]?\s*(?:\d+(?:\.\d+)?\s*PIPS?|\d{3,6}(?:\.\d+)?))')
 _EXPLICIT_REENTRY = re.compile(
@@ -50,9 +54,11 @@ _EXPLICIT_REENTRY = re.compile(
     r"RE\s*-?\s*ENTRY\s+(?P<side_after>BUY|SELL|SEL))"
     r"(?P<levels>(?:\s+" + _LEVEL + r"){0,4})\s*[.!‼️✅]*\s*$", re.I
 )
-_MARKET_NOW = re.compile(
-    r'^\s*(?:(?:GOLD|XAUUSD)\s+)?(BUY|SELL|SEL)\s+NOW'
-    r'(?P<levels>(?:\s+' + _LEVEL + r'){0,3})\s*[.!‼️]*\s*$', re.I
+_MARKET_PREFIX = r'^\s*(?:(?:GOLD|XAUUSD)\s+)?(BUY|SELL|SEL)\s+NOW'
+_MARKET_NOW = re.compile(_MARKET_PREFIX + r'(?P<levels>(?:\s+' + _LEVEL + r'){0,3})\s*[.!‼️]*\s*$', re.I)
+_MARKET_UPDATE = re.compile(
+    _MARKET_PREFIX + r'(?P<levels>(?:\s+(?:' + _LEVEL
+    + r'|SL\s*[:=]?\s*\d{1,2})){0,3})\s*[.!‼️]*\s*$', re.I,
 )
 _UZ_PERSONAL_ENTRY = re.compile(
     r'^\s*(?:(?:GOLD|XAUUSD)\s+)?(?:'
@@ -131,15 +137,42 @@ def references_previous_targets(text: str) -> bool:
     return bool(_PREVIOUS_TP_REFERENCE.search(text or ''))
 
 
-def channel_stop(text: str) -> tuple[float | None, float | None]:
+def normalize_gold_protection(text: str) -> str:
+    return _PROTECTION_WORD.sub(lambda match: _PROTECTION_WORDS[match[0].lower()], text)
+
+
+def has_channel_stop(text: str) -> bool:
+    return bool(_SL.search(text) or _SL_PIPS.search(text) or _SHORT_SL.search(text))
+
+
+def protection_remainder(text: str) -> str:
+    text = normalize_gold_protection(text)
+    for level in (_SL_PIPS, _SL, _SHORT_SL, _TARGET, _RANGE):
+        text = level.sub(" ", text)
+    return " ".join(re.findall(r"[^\W_]+", text.casefold()))
+
+
+def channel_stop(text: str, *, reference: float | None = None) -> tuple[float | None, float | None]:
     """Read an explicit stop price or pip distance, rejecting ambiguous levels."""
     pip_matches = list(_SL_PIPS.finditer(text or ''))
     price_matches = [m for m in _SL.finditer(text or '')
                      if not any(m.start() == p.start() for p in pip_matches)]
+    if reference is not None:
+        price_matches.extend(m for m in _SHORT_SL.finditer(text or '')
+                             if not any(m.start() == p.start() for p in pip_matches))
     if len(pip_matches) + len(price_matches) > 1:
         raise ValueError('ambiguous_stop')
     pips = float(pip_matches[0].group(1)) if pip_matches else None
-    stop = float(price_matches[0].group(1)) if price_matches else None
+    stop = None
+    if price_matches:
+        raw = price_matches[0].group(1)
+        if len(raw) <= 2 and reference is not None:
+            expanded = _expand_suffix(raw, reference)
+            if expanded is None:
+                raise ValueError('ambiguous_stop')
+            stop = float(expanded)
+        else:
+            stop = float(raw)
     if pips is not None and not 0 < pips <= 1000:
         raise ValueError('invalid_stop_distance')
     if stop is not None and (not math.isfinite(stop) or stop <= 0):
@@ -147,12 +180,13 @@ def channel_stop(text: str) -> tuple[float | None, float | None]:
     return stop, pips
 
 
-def stop_only_post(text: str) -> tuple[float | None, float | None] | None:
+def stop_only_post(text: str, *, reference: float | None = None) -> tuple[float | None, float | None] | None:
     """Accept a standalone SL only when it is the whole reply, without extra instructions."""
     value = (text or '').strip()
-    if not re.fullmatch(r'SL\s*[:=]?\s*(?:\d+(?:\.\d+)?\s*PIPS?|\d{3,6}(?:\.\d+)?)\s*[.!‼️✅]*', value, re.I):
+    if not re.fullmatch(r'SL\s*[:=]?\s*(?:\d+(?:\.\d+)?\s*PIPS?|\d{3,6}(?:\.\d+)?|\d{1,2})\s*[.!‼️✅]*', value, re.I):
         return None
-    return channel_stop(value)
+    stop = channel_stop(value, reference=reference)
+    return stop if any(level is not None for level in stop) else None
 
 
 def entry_identity(text: str) -> tuple[str, str | None, str | None] | None:
@@ -194,21 +228,24 @@ def equivalent_entry_revision(original: str, revised: str) -> bool:
         return False
     if before[1] is None or after[1] is None:
         return before == after
+    def body(text: str) -> str:
+        text = re.sub(r'\bTP\s*[:=]?\s*\d{1,6}(?:\.\d+)?\b', '', text, flags=re.I)
+        text = re.sub(r'\bSL\s*[:=]?\s*\d+(?:\.\d+)?(?:\s*PIPS?)?\b', '', text, flags=re.I)
+        return ' '.join(_RANGE.sub('<zone>', text).lower().split())
+    if body(original) != body(revised):
+        return False
+    if before == after:
+        return True
     if len(before[1]) < 4 and len(after[1]) < 4:
         return False
     anchor = float(before[1] if len(before[1]) >= 4 else after[1])
     old_post = parse_uz_gold_post(original, quote=anchor, fallback_levels=True)
     new_post = parse_uz_gold_post(revised, quote=anchor, fallback_levels=True)
-    if old_post.kind != 'entry' or new_post.kind != 'entry' or old_post.zone is None or old_post.zone != new_post.zone:
-        return False
-    def body(text: str) -> str:
-        text = re.sub(r'\bTP\s*[:=]?\s*\d{1,6}(?:\.\d+)?\b', '', text, flags=re.I)
-        text = re.sub(r'\bSL\s*[:=]?\s*\d+(?:\.\d+)?(?:\s*PIPS?)?\b', '', text, flags=re.I)
-        return ' '.join(_RANGE.sub('<zone>', text).lower().split())
-    return body(original) == body(revised)
+    return old_post.kind == new_post.kind == 'entry' and old_post.zone is not None and old_post.zone == new_post.zone
 
 
-def parse_uz_gold_post(text: str, *, quote: float | None, fallback_levels: bool = False) -> GoldZonePost:
+def parse_uz_gold_post(text: str, *, quote: float | None, fallback_levels: bool = False,
+                       short_stop_reference: float | None = None) -> GoldZonePost:
     """Interpret a channel post without authorizing a trade or guessing absent SL."""
     text = text or ''
     lower = text.lower()
@@ -228,7 +265,8 @@ def parse_uz_gold_post(text: str, *, quote: float | None, fallback_levels: bool 
     if reentry:
         side = reentry.group("side_before") or reentry.group("side_after")
         normalized = f"{reentry.group('zone')} {side} zone{reentry.group('levels')}"
-        return parse_uz_gold_post(normalized, quote=quote, fallback_levels=fallback_levels)
+        return parse_uz_gold_post(normalized, quote=quote, fallback_levels=fallback_levels,
+                                  short_stop_reference=short_stop_reference)
     if re.search(r'\bre\s*-?\s*entry\b|\brentery\b', lower):
         return GoldZonePost('management', action='reentry_request')
     personal = _UZ_PERSONAL_ENTRY.fullmatch(text)
@@ -238,14 +276,15 @@ def parse_uz_gold_post(text: str, *, quote: float | None, fallback_levels: bool 
         # Reuse the same price, target and contradiction checks as explicit
         # buy/sell zone posts; no prices are inferred without a fresh quote.
         normalized = f"{zone} {'buy' if side.lower().startswith('buy') else 'sell'}{personal.group('levels')}"
-        return parse_uz_gold_post(normalized, quote=quote, fallback_levels=fallback_levels)
-    market = _MARKET_NOW.fullmatch(text)
+        return parse_uz_gold_post(normalized, quote=quote, fallback_levels=fallback_levels,
+                                  short_stop_reference=short_stop_reference)
+    market = (_MARKET_NOW if short_stop_reference is None else _MARKET_UPDATE).fullmatch(text)
     if market:
         side = 'buy' if market.group(1).lower() == 'buy' else 'sell'
         raw_targets = _TARGET.findall(market.group('levels'))
         ignored_levels: list[str] = []
         try:
-            stop, pips = channel_stop(market.group('levels'))
+            stop, pips = channel_stop(market.group('levels'), reference=short_stop_reference)
         except ValueError as exc:
             if not fallback_levels:
                 return GoldZonePost('invalid', side=side, reason=str(exc))
@@ -310,7 +349,7 @@ def parse_uz_gold_post(text: str, *, quote: float | None, fallback_levels: bool 
         targets.clear()
         ignored_levels.append('invalid_targets')
     try:
-        stop, pips = channel_stop(text)
+        stop, pips = channel_stop(text, reference=short_stop_reference)
     except ValueError as exc:
         if not fallback_levels:
             return GoldZonePost('invalid', side=side, zone=zone, reason=str(exc))

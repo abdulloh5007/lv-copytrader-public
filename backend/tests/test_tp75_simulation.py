@@ -38,6 +38,69 @@ def test_tp200_uses_fixed_lots_and_accepts_reentry_after_two_stops():
     assert not any(move["cause"] == "day_goal" for move in sell["stop_moves"])
 
 
+def test_tp200_opens_opposite_signal_while_previous_pair_is_still_open():
+    state = paper.new_day(1000, 1, REF, classic=True)
+    plans = [plan("12317", 2, "3750-55 sell"), plan("12322", 3, "Gold 55-50 buy"),
+             plan("12323", 4, "BUY NOW")]
+    paper.replay(state, plans, [tick(2, 3750.16, 3750.22), tick(3, 3756.322, 3756.382),
+                               tick(4, 3756.5, 3756.56)], 4, 0)
+    sell, buy = state["signals"]
+    assert [sell["signal_id"], buy["signal_id"]] == ["12317", "12322"]
+    assert buy["entry"] == 3756.382
+    assert [(o["lots"], o["initial_sl"], o["tp"]) for o in buy["orders"]] == [
+        (.1, 3746.382, 3776.382), (.1, 3746.382, None),
+    ]
+
+    paper.replay(state, plans, [tick(305, 3760.128, 3760.188), tick(306, 3776.401),
+                               tick(307, 3780), tick(308, 3771)], 308, 0)
+    assert [o["result"]["cause"] for o in sell["orders"]] == ["sl", "sl"]
+    assert [o["result"]["cause"] for o in buy["orders"]] == ["tp", "trailing"]
+    assert len(state["signals"]) == 2
+
+
+async def test_tp200_replays_linked_addon_as_one_independent_fixed_order(data_dir, monkeypatch):
+    await init_db()
+    day = date(2026, 12, 2)
+    first = utc_start(day) + timedelta(hours=8)
+    at = first.timestamp()
+    async with session_scope() as session:
+        source = Source(kind="telegram", chat_id=432, title="Example", entity_type="channel", is_active=True)
+        session.add(source)
+        await session.flush()
+        await paper.set_setting(session, paper.CLASSIC_CONTROL, {
+            "source": source.id, "start": day.isoformat(), "day": day.isoformat(), "balance": 1000,
+        })
+        session.add_all([
+            Message(source_id=source.id, message_id=12283, kind="text", status="received", text="Gold sell 3624-28",
+                    posted_at=first, received_at=first),
+            Message(source_id=source.id, message_id=12284, kind="text", status="received", text="31dalivka qiling",
+                    posted_at=first + timedelta(seconds=3), received_at=first + timedelta(seconds=3), reply_to_message_id=12283),
+        ])
+
+    async def quotes(_symbol, left, right):
+        return [point for point in [tick(at, 3624), tick(at+3, 3630.083), tick(at+5, 3634.042, 3634.142),
+                                    tick(at+7, 3640.022, 3640.122)] if left*1000 <= point[0] <= right*1000]
+
+    async def candidates(_symbol):
+        return [REF]
+
+    async def offset(*_):
+        return 0
+
+    monkeypatch.setattr(paper, "server_time_offset", offset)
+    runtime = SimpleNamespace(settings=settings, resolver=SimpleNamespace(candidates=candidates),
+                              rpc=SimpleNamespace(copy_quote_ticks=quotes))
+    await paper.advance(runtime, at + 19, classic=True)
+    await paper.advance(runtime, at + 20, classic=True)
+    _, days = await paper.public_days(day, day, classic=True)
+    primary, addon = days[day.isoformat()]["signals"]
+    assert len(primary["orders"]) == 2 and primary["orders"][0]["initial_sl"] == 3634
+    assert addon["kind"] == "addon"
+    order, = addon["orders"]
+    assert (order["lots"], order["entry"], order["initial_sl"], order["tp"]) == (.1, 3630.083, 3640.083, 3610.083)
+    assert order["result"]["cause"] == "sl"
+
+
 async def test_tp200_carries_the_runner_and_counts_exits_on_their_own_day(data_dir, monkeypatch):
     await init_db()
     day = date(2026, 12, 1)
@@ -71,6 +134,50 @@ async def test_tp200_carries_the_runner_and_counts_exits_on_their_own_day(data_d
     assert second["signals"][0]["orders"][1]["result"]["cause"] == "trailing"
 
 
+async def test_trade_chart_joins_midnight_and_extends_after_each_exit(data_dir, monkeypatch):
+    await init_db()
+    yesterday = date(2026, 12, 4)
+    today = yesterday + timedelta(days=1)
+    midnight = int(utc_start(today).replace(tzinfo=UTC).timestamp())
+    entry = midnight - 125 * 60 + 30
+    exit_at = midnight + 11 * 60 + 1
+    entry_bar = entry // 60 * 60
+    exit_bar = exit_at // 60 * 60
+    signal = {"opened_at": entry, "orders": [{"opened_at": entry, "result": {"at": exit_at}}]}
+
+    def stored(start, end, signals):
+        bid = [[at, 3700, 3701, 3699, 3700] for at in range(start, end, 60)]
+        ask = [[at, 3700.1, 3701.1, 3699.1, 3700.1] for at in range(start, end, 60)]
+        return {"symbol": REF.name, "bid": bid, "ask": ask, "signals": signals}
+
+    async with session_scope() as session:
+        await paper.set_setting(session, paper.CLASSIC_PREFIX + yesterday.isoformat(),
+                                stored(entry_bar - 50 * 60, midnight, []))
+        await paper.set_setting(session, paper.CLASSIC_PREFIX + today.isoformat(),
+                                stored(midnight, exit_bar + 60, [signal]))
+
+    class Rpc:
+        async def copy_quote_ticks(self, symbol, start, end):
+            assert symbol == REF.name and end - start <= 900
+            return [tick(at + 1, 3705, 3705.1) for at in range(start, end, 60)]
+
+    async def offset(*_):
+        return 0
+
+    monkeypatch.setattr(paper, "server_time_offset", offset)
+    runtime = SimpleNamespace(rpc=Rpc(), resolver=None)
+    args = (runtime, today, entry * 1000, exit_at * 1000)
+    partial = await paper.public_trade_chart(*args, classic=True, now=exit_bar + 4 * 60 + 10)
+    assert partial["live"] and partial["after"] == 3
+    full = await paper.public_trade_chart(*args, classic=True, now=exit_bar + 21 * 60 + 20)
+    assert not full["live"] and full["after"] == 20
+    times = [bar[0] for bar in full["bid"]]
+    assert times[0] == entry_bar - 50 * 60 and times[-1] == exit_bar + 20 * 60
+    assert len(times) > 180 and entry_bar in times and exit_bar in times
+    assert await paper.public_trade_chart(runtime, today, (entry + 1) * 1000, exit_at * 1000,
+                                          classic=True, now=exit_bar + 22 * 60) is None
+
+
 @pytest.mark.parametrize("target_text,command,target,closed", [
     ("68-72 buy zone", "B/u da yoping narx entry zoneda", 2, True),
     ("68-72 buy zone", "B/u da yoping narx entry zoneda", 1, False),
@@ -92,13 +199,13 @@ def test_tp200_closes_only_a_verified_link_and_can_take_the_next_sell(target_tex
         tick(10, 3648.9, 3649.008), tick(11, 3654, 3654.026),
     ], 11, 0, close_plans=paper.close_plans_from_rows(rows))
     buy = state["signals"][0]
+    assert [s["signal_id"] for s in state["signals"]] == ["1", "4"]
+    assert state["signals"][1]["orders"][0]["result"]["cause"] == "tp"
     if closed:
         assert [o["result"]["cause"] for o in buy["orders"]] == ["channel_close", "channel_close"]
         assert [o["result"]["price"] for o in buy["orders"]] == [3664.52, 3664.52]
-        assert [s["signal_id"] for s in state["signals"]] == ["1", "4"]
         assert state["net"] == pytest.approx(320.04)
     else:
-        assert [s["signal_id"] for s in state["signals"]] == ["1"]
         assert all(o["result"]["cause"] == "sl" for o in buy["orders"])
 
 
@@ -381,9 +488,12 @@ async def test_tp75_addon_scenario_has_its_own_balance_and_replays_a_closed_pare
         await paper.advance(runtime, utc_start(day + timedelta(days=1)).timestamp() + 2, include_addons=include_addons)
 
     snapshot = await public_snapshot(cfg, day + timedelta(days=1))
-    assert snapshot["tp75_start"] == snapshot["tp75_addons_start"] == day.isoformat()
+    assert snapshot["tp75_start"] == day.isoformat()
     displayed = next(item for item in snapshot["week"]["days"] if item["date"] == day.isoformat())
-    baseline, addons = displayed["tp75"], displayed["tp75_addons"]
+    assert "tp75_addons" not in displayed
+    baseline = displayed["tp75"]
+    _, archived = await paper.public_days(day, day, include_addons=True)
+    addons = archived[day.isoformat()]
     assert baseline["balance"] == 929.02
     assert len(baseline["signals"]) == 1 and baseline["full_stops"] == 1
     assert addons["balance"] == 981.03

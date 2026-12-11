@@ -5,8 +5,69 @@ private and public releases share the same version, with separate Git histories.
 
 ## [Unreleased]
 
+### Simulations
+
+- Add an offline autonomous replay for XAUUSD with three candle-based strategies,
+  two risk profiles, a holdout period, execution-cost stress tests, and a trade journal.
+- Serve the S1 report at `/performance/s1` with all 24 runs and their daily trade journals.
+- Compare the two leading S1 strategies on six months and a year of broker history,
+  with a separate pre-selection period and stress tests at `/performance/s1/long`.
+- Validate the frozen S1-v2 rules across calendar years and months with three risk
+  profiles and publish the results at `/performance/s1/history`.
+- Compare v2 with a closed-candle H1 trend filter at 2%, 4%, 10%, and 20%
+  simulated risk per trade. Publish the comparison at `/performance/s1/risk`.
+- Compare both P1 variants on new XAUUSD Bid/Ask ticks, with separate realized
+  and open-position P&L in the forward paper replay at `/performance/s1/forward`.
+- Refresh the forward paper comparison after each weekday session and show the
+  isolated TP/SL outcome of H1-rejected signals at a fixed 0.01 lot.
+- Add a third P1 paper account that waits for M15 breakout confirmation before
+  re-entering the stopped side. Show each rejected entry and its tick outcome.
+- Compare the P1 H1 trend-strength filter and a 1.5R take-profit separately
+  against the existing 2R controls, using historical and forward data.
+
+### Telegram
+
+- Add an owner-only X Trading offer watcher that sends the company, MT5
+  server and account number in three messages when a new matching offer arrives.
+  Recognize direct offers to trade for one person when no balance is stated.
+  Follow the account number with a separate message containing the reservation phrase.
+- Review unfamiliar X Trading offers with the configured AI while matching known
+  formats immediately. Verify the current post revision before sending.
+- Allow the Telegram bot to use Russian independently of the dashboard language.
+  Explain common signal skips, AI failures, and MT5 rejections in plain Russian.
+
 ### Trading performance
 
+- Route Cyrillic TP and abbreviated SL edits to the linked gold position.
+  Confirm levels in MT5 before reporting success and show verified changes.
+- Interpret protection instructions with the configured model when a linked
+  gold edit or reply uses unfamiliar wording. Verify the posted levels and
+  keep the existing stop when an interpreted level would loosen it. Cover
+  conditional instructions and invented prices with simulated-broker tests.
+- Recheck the same risk cap on fresh bid/ask quotes before the first broker
+  submission, within the existing signal wait window, and log rejected quotes.
+
+- Continue the gold zone wait if the last quote moves out of range before
+  the first order is sent, with no retry after a broker submission.
+- Show every trade's M1 window with up to 50 candles before entry and 20 after
+  exit, including across midnight. Refresh the chart while the last candles form.
+- Let the AI interpret fresh gold-channel posts outside the known entry syntax
+  using their original prices. Flag ambiguous signals in Telegram and share
+  verified interpretations with the paper replays.
+- Replace the daily 0.02-lot replay with TP200 at two 0.01-lot orders. Both TP200
+  sizes share fills and charts, with separately scaled balances, fees and results.
+  Start the 0.02-lot simulation at $100. Retire the TP75 add-on view and stop both
+  retired background replays.
+- Show the current week and month for both TP200 sizes, with the same week
+  picker inside the month as the other Performance modes.
+- Give Performance a wallet-style layout with current balances for all five
+  modes, separate period results, and the existing calendar and trade charts.
+- Let TP200 open a fresh opposite-direction pair while the prior pair is still
+  active, with independent stops, targets, trailing and channel-linked exits.
+- Switch the standalone $1,000 TP75 live paper account to 224 | VIP. Route each new post to one
+  of three Codex workers, with channel-specific context, optional image review and quote-based
+  expansion of abbreviated entry prices. Preserve Magdag Invest history with its live feed and calls paused.
+- Resolve 224 | VIP by its original Telegram channel ID after its old public username moved to another channel.
 - Add a separate X Trading TP200 simulation with two fixed 0.10-lot orders,
   a 100-pip stop, TP1 at 200 pips, and a trailing runner. Include re-entries
   and a 14-day historical view. Carry open positions through day boundaries
@@ -14,6 +75,8 @@ private and public releases share the same version, with separate Git histories.
 - Replay linked channel close-at-break-even requests in TP200 at the first
   available Bid/Ask after receipt. Verify matching zones for a deleted and
   quickly reposted signal, and rebuild the historical report from saved ticks.
+- Include linked X Trading add-ons in TP200 as an independent 0.10-lot order
+  with a 100-pip SL and 200-pip TP. Carry a still-open add-on past midnight.
 
 - Add a separate Magdag Invest paper service with TP75 and a local dashboard,
   an independent balance and journal, and a channel review agent.
@@ -144,6 +207,14 @@ private and public releases share the same version, with separate Git histories.
   position closed by the app.
 
 ### Gold-channel signal corrections
+
+- Bound the pre-entry AI check to two short attempts on connection failures.
+  Report AI service failures separately and recheck a fresh target-only edit
+  after a failed check when the original signal has no broker exposure.
+- Surface Codex model-capacity errors during tool-free signal checks instead
+  of waiting for the upstream retry countdown.
+- Let GPT-6 Luna confirm a new X Trading signal when Terra is overloaded or
+  times out. Use separate short deadlines and record both attempted models.
 
 - Treat a linked request to hold at break-even as a protective stop adjustment,
   and wait for an admissible market price without discarding the existing stop.

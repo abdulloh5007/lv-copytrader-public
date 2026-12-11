@@ -139,7 +139,7 @@ async def sampled_drawdown(session, start, end, realized) -> dict:
             "sampled_from": samples[0][0] if samples else None}
 
 
-async def sample_equity(runtime, now: datetime) -> None:
+async def sample_equity(runtime, now: datetime) -> float | None:
     async with session_scope() as session:
         binding = await get_setting(session, "trading.account_binding", {})
         tickets = (await session.scalars(select(Trade.ticket).where(Trade.external.is_(False), owns_trade(runtime.settings),
@@ -150,18 +150,21 @@ async def sample_equity(runtime, now: datetime) -> None:
     if (account is None or str(account.currency) != runtime.settings.PERFORMANCE_CURRENCY
             or account.login != binding.get("login") or str(account.server).casefold() != str(binding.get("server", "")).casefold()):
         return
+    amount = getattr(account, "balance", None)
+    balance = round(amount, 2) if isinstance(amount, (int, float)) and math.isfinite(amount) else None
     positions = await runtime.rpc.positions_get()
     if positions is None:
-        return
+        return balance
     known = set(tickets)
     floating = sum(float(position.profit) + float(position.swap) for position in positions if int(position.ticket) in known)
     if not math.isfinite(floating):
-        return
+        return balance
     key = EQUITY_PREFIX + now.astimezone(TZ).date().isoformat()
     at = int(now.timestamp())
     async with session_scope() as session:
         samples = await get_setting(session, key, [])
         await set_setting(session, key, [*samples, [at, round(floating, 2)]][-1500:])
+    return balance
 
 
 def replay_ticks(revisions, ticks, pip: float) -> dict:

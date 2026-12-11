@@ -97,7 +97,7 @@ from app.trading.constants import (
     retcode_name,
     timeframe_value,
 )
-from app.trading.daily_gold_size import GoldDaySize, gold_size_error, size_gold_for_day
+from app.trading.daily_gold_size import GOLD_RISK_CHANGED, GoldDaySize, gold_size_error, size_gold_for_day
 from app.trading.daily_simulation import record as record_simulation, revise as revise_simulation
 from app.trading.daily_target import TARGET_REACHED, UNAVAILABLE, check_daily_goal, daily_target, dynamic_gold_size_enabled
 from app.trading.gold_break_even import PENDING as GOLD_BE_PENDING, request as request_gold_break_even
@@ -417,6 +417,8 @@ class RunContext:
     corrected_entry: bool = False
     semantic_target_message_id: int | None = None
     semantic_target_context_checked: bool = False
+    semantic_entry_text: str | None = None
+    semantic_protection_text: str | None = None
     trailing_config_token: tuple[Any, ...] | None = None
 
 
@@ -1881,20 +1883,29 @@ class Executor:
                 if int(row.edit_date) < int(stamp.timestamp()) or int(row.edit_date) > int(time.time()) + 2:
                     raise ConfigError("first observed edit could not be verified")
             if ctx.corrected_entry:
-                from app.ai.uz_gold_zone import CORRECTION_RETRY_REASONS, entry_identity
+                from app.ai.uz_gold_zone import (CORRECTION_RETRY_REASONS, GOLD_AI_SERVICE_ERROR,
+                                                 entry_identity, equivalent_entry_revision)
                 prior = (await session.execute(select(Run).join(
                     Message, Run.message_row_id == Message.id
                 ).where(Message.source_id == row.source_id, Message.message_id == row.message_id,
                         Message.id < row.id, Run.kind == "signal", Run.id != ctx.run_id)
                          .order_by(Run.started_at.desc()).limit(1))).scalars().first()
+                normal_retry = (prior is not None and prior.status == "finished" and prior.decision == "ignored"
+                                and str(prior.summary or "") in CORRECTION_RETRY_REASONS)
+                service_retry = False
+                if prior is not None and prior.status == "error" and prior.error == GOLD_AI_SERVICE_ERROR:
+                    failed_post = await session.get(Message, prior.message_row_id)
+                    service_retry = (failed_post is not None and not failed_post.catchup and not failed_post.deleted_at
+                                     and failed_post.posted_at == row.posted_at
+                                     and equivalent_entry_revision(str(failed_post.text or ""), str(row.text or "")))
                 if (not entry_followups or not row.edit_date or row.catchup or row.reply_to_message_id
                         or entry_identity(str(row.text or "")) is None or prior is None
-                        or prior.status != "finished" or prior.decision != "ignored"
-                        or str(prior.summary or "") not in CORRECTION_RETRY_REASONS
+                        or not (normal_retry or service_retry)
                         or row.posted_at is None):
                     raise ConfigError("corrected entry could not be verified")
                 stamp = row.posted_at.replace(tzinfo=timezone.utc) if row.posted_at.tzinfo is None else row.posted_at
-                if int(row.edit_date) < int(stamp.timestamp()) or int(row.edit_date) > int(time.time()) + 2:
+                if (int(row.edit_date) < int(stamp.timestamp()) or int(row.edit_date) > int(time.time()) + 2
+                        or (service_retry and int(row.edit_date) - int(stamp.timestamp()) > 60)):
                     raise ConfigError("corrected entry could not be verified")
             latest = (await session.execute(select(Message).where(
                 Message.source_id == row.source_id, Message.message_id == row.message_id
@@ -1905,7 +1916,7 @@ class Executor:
                 import re
                 from app.ai.uz_gold_zone import entry_identity, equivalent_entry_revision
                 first_id = entry_identity(str(row.text or ""))
-                if not entry_followups or row.edit_date or row.catchup or first_id is None:
+                if not entry_followups or row.edit_date or row.catchup or first_id is None or ctx.semantic_entry_text:
                     raise _GoldMessageSuperseded("gold channel message has a newer revision")
                 revisions = (await session.execute(select(Message).where(
                     Message.source_id == row.source_id, Message.message_id == row.message_id,
@@ -2242,7 +2253,7 @@ class Executor:
                         or plan.gold_day_size.fallback_target != (first_tp <= 0)
                         or (first_tp > 0 and abs(plan.legs[0].tp - first_tp) > ref.point)):
                     return "add-on channel levels changed before order"
-                error = gold_size_error(ref, quote, plan.side, plan.gold_day_size)
+                error = gold_size_error(ref, quote, plan.side, plan.gold_day_size, signal_ref=ctx.signal_ref)
                 if error:
                     return error
                 async with session_scope() as session:
@@ -2389,7 +2400,7 @@ class Executor:
                 return "gold channel signal timestamp is missing"
             if stamp.tzinfo is None:
                 stamp = stamp.replace(tzinfo=timezone.utc)
-            planning_text = await self._uz_gold_entry_text_with_context(
+            planning_text = ctx.semantic_entry_text or await self._uz_gold_entry_text_with_context(
                 row, quote=(float(quote.bid) + float(quote.ask)) / 2,
                 semantic_source_id=ctx.semantic_target_message_id,
                 semantic_context_checked=ctx.semantic_target_context_checked)
@@ -2418,7 +2429,7 @@ class Executor:
                                 0.5 if candidate.channel_stop_pips is not None else max(plan.ref.point, 1e-8))))
                         or (candidate.targets and abs(candidate.targets[0] - size.take_profit) > plan.ref.point)):
                     return "gold channel direction or levels changed before order"
-                error = gold_size_error(plan.ref, quote, plan.side, size)
+                error = gold_size_error(plan.ref, quote, plan.side, size, signal_ref=ctx.signal_ref)
                 if error:
                     return error
                 async with session_scope() as session:
@@ -2476,7 +2487,7 @@ class Executor:
                 return _refuse("signal timestamp is missing", stage="channel_profile")
             if stamp.tzinfo is None:
                 stamp = stamp.replace(tzinfo=timezone.utc)
-            planning_text = await self._uz_gold_entry_text_with_context(
+            planning_text = ctx.semantic_entry_text or await self._uz_gold_entry_text_with_context(
                 row, quote=(float(quote.bid) + float(quote.ask)) / 2,
                 semantic_source_id=ctx.semantic_target_message_id,
                 semantic_context_checked=ctx.semantic_target_context_checked)
@@ -2516,7 +2527,9 @@ class Executor:
                 return refusal
             assert plan is not None
             plan.gold_single_position = single
-            if planning_text != str(row.text or ""):
+            if ctx.semantic_entry_text:
+                plan.notes.append("Entry interpreted by AI from the original channel post.")
+            elif planning_text != str(row.text or ""):
                 plan.notes.append("Targets inherited from the previous verified channel signal.")
             if dynamic:
                 self._attach_daily_size(plan, size)
@@ -2550,6 +2563,8 @@ class Executor:
             if failure:
                 if failure == "gold channel targets no longer match the verified signal":
                     return _refuse("gold channel entry refused: targets_changed_before_order", stage="channel_profile")
+                if failure == GOLD_RISK_CHANGED:
+                    return _refuse(failure, stage="channel_profile", pre_send_quote_risk=True)
                 return _refuse(failure, stage="channel_profile")
             refusal = await self._entry_open_gate(work, plan)
             if refusal is not None:
@@ -2599,12 +2614,16 @@ class Executor:
     @_serialize_broker_write
     async def update_uz_gold_signal(self, ctx: RunContext) -> dict[str, Any]:
         """Apply two targets or a break-even request to the exact tracked signal only."""
-        from app.ai.uz_gold_zone import entry_identity, parse_uz_gold_post, stop_only_post, target_count
+        from app.ai.uz_gold_zone import (channel_stop, entry_identity, normalize_gold_protection, parse_uz_gold_post,
+                                         stop_only_post, target_count)
         from app.trading.symbols import _strip_suffix
         try:
             try:
                 row, _policy = await self._uz_gold_context(ctx)
             except _GoldMessageSuperseded:
+                if ctx.semantic_protection_text:
+                    return _refuse("channel protection was superseded during interpretation",
+                                   stage="channel_profile", code="superseded_protection")
                 # Skipping an obsolete update is safe only when neither the local
                 # chain nor the broker has any exposure, including pending orders.
                 # If either check is unavailable or nonempty, fail closed as before.
@@ -2643,7 +2662,7 @@ class Executor:
                 return _refuse("unthreaded break-even request cannot be matched safely", stage="channel_profile")
             if not is_be and not row.edit_date and row.reply_to_message_id is None:
                 return _refuse("target update is not an edit or a reply", stage="channel_profile")
-            if row.reply_to_message_id:
+            if row.reply_to_message_id and not ctx.semantic_protection_text:
                 adopted = await self._update_adopted_gold_addon(ctx, row, is_be=is_be)
                 if adopted is not None:
                     return adopted
@@ -2666,7 +2685,7 @@ class Executor:
                 if len(trades) != len(family_trades):
                     return _refuse("signal positions are ambiguous", stage="channel_profile")
                 if not trades:
-                    if self.settings.DAILY_PROFIT_DYNAMIC_GOLD_SIZE:
+                    if self.settings.DAILY_PROFIT_DYNAMIC_GOLD_SIZE and not ctx.semantic_protection_text:
                         refs = await guards.chain_signal_refs(session, row.signal_ref)
                         if await revise_simulation(self.runtime, ctx, row, refs, break_even=is_be):
                             return {"ok": True, "simulated": True, "message": "Simulated protection updated."}
@@ -2678,8 +2697,30 @@ class Executor:
                 if original is None:
                     return _refuse("original signal is unavailable", stage="channel_profile")
                 reference = float(trades[0].entry_price)
-                before = parse_uz_gold_post(str(original.text or ""), quote=reference, fallback_levels=True)
-                after = parse_uz_gold_post(str(row.text or ""), quote=reference, fallback_levels=True)
+                before = parse_uz_gold_post(normalize_gold_protection(str(original.text or "")),
+                                            quote=reference, fallback_levels=True)
+                protection_text = normalize_gold_protection(str(row.text or ""))
+                stop_reference = sum(before.zone) / 2 if before.zone else reference
+                after = parse_uz_gold_post(protection_text, quote=reference, fallback_levels=True,
+                                           short_stop_reference=stop_reference)
+                if ctx.semantic_protection_text:
+                    if (before.kind != "entry" or original.message_id != (row.reply_to_message_id or row.message_id)
+                            or (row.reply_to_message_id and entry_identity(protection_text))
+                            or (not row.reply_to_message_id and (
+                                after.kind != "entry" or after.side != before.side or after.zone != before.zone))):
+                        return _refuse("interpreted protection does not match the original signal",
+                                       stage="channel_profile")
+                    normalized_entry = (
+                        f"{before.zone[0]:g}-{before.zone[1]:g} {before.side}"
+                        if before.zone else f"{before.side} NOW"
+                    )
+                    targets = " ".join(level for level in ctx.semantic_protection_text.splitlines() if level.startswith("TP "))
+                    after = parse_uz_gold_post(f"{normalized_entry} {targets}", quote=reference, fallback_levels=True)
+                    stop, pips = channel_stop(ctx.semantic_protection_text, reference=stop_reference)
+                    if "invalid_targets" in after.ignored_levels:
+                        return _refuse("interpreted target does not match the original trade direction",
+                                       stage="channel_profile")
+                    after = replace(after, sl=stop, sl_pips=pips)
                 if count == 1:
                     targets = after.targets[:1]
                     if not targets and after.verified_first_target is not None:
@@ -2687,8 +2728,8 @@ class Executor:
                     after = replace(after, targets=targets)
                 elif len(after.targets) > 2:
                     after = replace(after, targets=after.targets[:2])
-                if row.reply_to_message_id is not None and before.kind == "entry":
-                    stop_reply = stop_only_post(str(row.text or ""))
+                if row.reply_to_message_id is not None and before.kind == "entry" and not ctx.semantic_protection_text:
+                    stop_reply = stop_only_post(protection_text, reference=stop_reference)
                     if stop_reply is not None:
                         after = replace(before, targets=(), sl=stop_reply[0], sl_pips=stop_reply[1])
                 family_refs = await guards.chain_signal_refs(session, original.signal_ref)
@@ -2698,7 +2739,8 @@ class Executor:
                     Message.id < row.id,
                 ))).scalars().all()
                 prior_channel_targets = any(
-                    parse_uz_gold_post(str(text or ""), quote=reference, fallback_levels=True).targets
+                    parse_uz_gold_post(normalize_gold_protection(str(text or "")), quote=reference,
+                                       fallback_levels=True).targets
                     for text in earlier
                 )
                 trailing = await profit_trailing_config(session)
@@ -2732,6 +2774,16 @@ class Executor:
                     return _refuse("updated targets conflict with the original signal", stage="channel_profile")
             work = replace(ctx, signal_ref=trades[0].signal_ref, origin="uz_gold_management", bypass_arm=True)
             changed, unchanged, failures, pending = [], [], [], []
+            confirmed_levels: dict[int, list[str]] = {}
+
+            def record_levels(ticket: int, result: dict[str, Any], field: str) -> None:
+                digits = int(result["digits"])
+                old, new = float(result[f"old_{field}"]), float(result[field])
+                if old != new:
+                    confirmed_levels.setdefault(ticket, []).append(
+                        f"{field.upper()} {_price_text(old, digits)} → {_price_text(new, digits)}"
+                    )
+
             for trade in sorted(trades, key=lambda t: t.split_index):
                 await self._uz_gold_context(ctx)
                 position, refusal = await self._find_position(trade.ticket)
@@ -2778,22 +2830,22 @@ class Executor:
                         protected = pricing.stop_is_at_or_beyond_breakeven(side, entry, existing_sl)
                         would_loosen = ((side == "buy" and stop < existing_sl) or
                                         (side == "sell" and stop > existing_sl))
+                        if ctx.semantic_protection_text and existing_sl > 0 and would_loosen:
+                            failures.append("interpreted stop would weaken the existing protection")
+                            continue
                         if not (protected and would_loosen) and abs(existing_sl - stop) > 1e-8:
                             result = await self.modify_position(work, ticket=int(position.ticket), sl=stop,
                                                                 reason="channel stop added to existing position", notify=False)
                             if not result.get("ok"):
-                                failures.append(str(result.get("message") or "broker refused stop update"))
+                                if result.get("stage") == "sl_side":
+                                    failures.append(f"channel stop {stop:g} already reached; existing SL {existing_sl:g} kept")
+                                else:
+                                    failures.append(str(result.get("message") or "broker refused stop update"))
                                 continue
-                            checked, missing = await self._find_position(int(position.ticket))
-                            if missing is not None or checked is None or abs(float(checked.sl or 0) - stop) > max(ref.point, 1e-8):
-                                if checked is not None:
-                                    await self._update_trade(int(position.ticket), sl=float(checked.sl or 0),
-                                                             tp=float(checked.tp or 0))
-                                failures.append("channel stop update could not be verified")
-                                continue
+                            record_levels(int(position.ticket), result, "sl")
                             stop_changed = True
                     if not after.targets:
-                        if stop_changed and index == 0 and not prior_channel_targets:
+                        if stop_changed and index == 0 and not prior_channel_targets and not ctx.semantic_protection_text:
                             old_1r = pricing.one_r_take_profit(ref, side, entry, existing_sl)
                             if abs(float(position.tp or 0) - old_1r) <= max(ref.point, 1e-8):
                                 new_1r = pricing.one_r_take_profit(ref, side, entry, stop)
@@ -2802,6 +2854,7 @@ class Executor:
                                 if not retarget.get("ok"):
                                     failures.append(str(retarget.get("message") or "broker refused 1R target update"))
                                     continue
+                                record_levels(int(position.ticket), retarget, "tp")
                         if stop_changed:
                             changed.append(int(position.ticket))
                         else:
@@ -2827,29 +2880,31 @@ class Executor:
                                                         reason="channel targets added to existing positions", notify=False)
                 if result.get("ok"):
                     changed.append(int(position.ticket))
+                    if not is_be:
+                        record_levels(int(position.ticket), result, "tp")
                 else:
                     failures.append(str(result.get("message") or "broker refused update"))
             action = "break_even" if is_be else "channel_levels"
-            if failures:
-                return _refuse("channel update incomplete: " + failures[0], stage="channel_profile",
-                               action=action, updated=changed, unchanged=unchanged)
+            changed = list(dict.fromkeys([*changed, *confirmed_levels]))
             message = ("Break-even applied to matching positions." if is_be else
-                       "Channel levels applied to the existing positions.")
+                       "Channel levels confirmed by MT5." if changed else
+                       "Existing position levels are unchanged.")
             if pending:
                 message = f"{message} {GOLD_BE_PENDING}" if changed else GOLD_BE_PENDING
             if not is_be and after.ignored_levels:
                 message += " Unusable channel levels ignored: " + ", ".join(after.ignored_levels) + "."
             if changed:
                 detail = ("Break-even" if is_be else
-                          ", ".join(([f"SL {after.sl}"] if after.sl is not None else
-                                     [f"SL {after.sl_pips} pips from each entry"] if after.sl_pips is not None else []) +
-                                    [f"TP{idx + 1} {target}" for idx, target in enumerate(after.targets)] +
-                                    (["Ignored: " + ", ".join(after.ignored_levels)] if after.ignored_levels else [])))
+                          "\n".join(f"#{ticket} · {', '.join(values)}"
+                                    for ticket, values in confirmed_levels.items()))
                 rendered = self._render("render_modified", symbol=str(trades[0].symbol),
                                         side=before.side, tickets=changed, breakeven=is_be,
                                         detail=detail, signal_ref=trades[0].signal_ref)
                 if rendered:
                     self._notify("modified", rendered, link=await self._permalink_for(ctx))
+            if failures:
+                return _refuse("channel update incomplete: " + failures[0], stage="channel_profile",
+                               action=action, updated=changed, unchanged=unchanged)
             return {"ok": True, "action": action, "updated": changed, "unchanged": unchanged, "pending_tickets": pending,
                     "message": message}
         except asyncio.CancelledError:
@@ -4284,6 +4339,13 @@ class Executor:
                            await self._uz_gold_addon_guard(ctx, plan) if ctx.origin == "uz_gold_addon" else
                            await self._xauuad_entry_guard(ctx, plan.side))
             if entry_error:
+                if ctx.origin in {"uz_gold", "uz_gold_addon"} and leg_index == 0 and entry_error == GOLD_RISK_CHANGED:
+                    return _refuse(entry_error, stage="channel_profile", pre_send_quote_risk=True, plan=plan.summary())
+                if (ctx.origin == "uz_gold" and leg_index == 0
+                        and entry_error == "gold channel entry refused: quote_outside_entry_zone"):
+                    # The first order was checked, but nothing has been sent.
+                    # Keep the original refusal so the bounded zone wait can retry.
+                    return _refuse(entry_error, stage="channel_profile", plan=plan.summary())
                 if ctx.origin == "uz_gold_addon" and entry_error == "gold channel add-on refused: quote_outside_addon_zone":
                     return _refuse(entry_error, stage="channel_profile", plan=plan.summary())
                 leg.refusal = entry_error
@@ -5539,6 +5601,8 @@ class Executor:
             )
         if ctx.origin == "uz_gold":
             error = await self._uz_gold_entry_guard(ctx, plan)
+            if error == GOLD_RISK_CHANGED:
+                return _refuse(error, stage="channel_profile", pre_send_quote_risk=True)
             return _refuse(error, stage="channel_profile") if error else None
         metal_distance: float | None = None
         if plan.kind != "ladder":
@@ -5881,6 +5945,18 @@ class Executor:
                 symbol=ref.name,
             )
 
+        if ctx.origin == "uz_gold_management":
+            observed, missing = await self._find_position(number)
+            if missing is not None or observed is None:
+                return _refuse("channel level update could not be verified at MT5",
+                               stage="broker_readback", ticket=number)
+            actual_sl, actual_tp = float(observed.sl or 0), float(observed.tp or 0)
+            tolerance = max(ref.point / 2, 1e-8)
+            if abs(actual_sl - new_sl) > tolerance or abs(actual_tp - new_tp) > tolerance:
+                await self._update_trade(number, sl=actual_sl, tp=actual_tp)
+                return _refuse("channel level update did not match MT5 readback",
+                               stage="broker_readback", ticket=number, sl=actual_sl, tp=actual_tp)
+            new_sl, new_tp = actual_sl, actual_tp
         await self._update_trade(number, sl=new_sl, tp=new_tp)
         if (
             sl is not None

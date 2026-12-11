@@ -71,8 +71,9 @@ from app.trading.executor import Executor
 from app.trading.exit_review import watch as watch_exit_reviews
 from app.trading.gold_break_even import watch as watch_gold_break_even
 from app.trading.guards import SlWatchdog
-from app.trading.lot_comparison import public_chart as comparison_chart, watch as watch_lot_comparison
+from app.trading.lot_comparison import public_chart as comparison_chart
 from app.trading.tp75_simulation import public_chart as tp75_chart, watch as watch_tp75_simulation
+from app.trading.tp75_simulation import public_trade_chart
 from app.trading.tp75_simulation import watch_classic as watch_tp200_simulation
 from app.trading.performance import TZ, run_performance
 from app.trading.quote_cache import run_quote_cache
@@ -668,7 +669,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             runtime.tasks["performance"] = asyncio.create_task(run_performance(runtime, app.state))
             runtime.tasks["exit_review"] = asyncio.create_task(watch_exit_reviews(runtime))
             if settings.PERFORMANCE_PUBLIC:
-                runtime.tasks["lot_comparison"] = asyncio.create_task(watch_lot_comparison(runtime))
                 runtime.tasks["tp75_simulation"] = asyncio.create_task(watch_tp75_simulation(runtime))
                 runtime.tasks["tp200_simulation"] = asyncio.create_task(watch_tp200_simulation(runtime))
         if runtime is not None and settings.DAILY_PROFIT_TARGET_PERCENT:
@@ -1016,15 +1016,21 @@ def create_app() -> FastAPI:
     _include_router(app, demo_api, "demo")
 
     @app.get("/api/performance", tags=["performance"])
-    async def performance_snapshot(request: Request, chart: date | None = None, scenario: str = "comparison") -> JSONResponse:
+    async def performance_snapshot(request: Request, chart: date | None = None, scenario: str = "comparison",
+                                   opened_ms: int | None = None, closed_ms: int | None = None) -> JSONResponse:
         if not settings.PERFORMANCE_PUBLIC or not settings.PERFORMANCE_START_DATE:
             return _error_response(404, "not_found", "Performance has not been shared")
         if chart is not None:
             if scenario in ("comparison", "tp75", "tp75_addons", "tp200") and (
                 scenario == "tp200" or settings.PERFORMANCE_START_DATE <= chart
             ) and chart <= datetime.now(TZ).date():
-                candles = (await comparison_chart(chart) if scenario == "comparison"
-                           else await tp75_chart(chart, include_addons=scenario == "tp75_addons", classic=scenario == "tp200"))
+                if opened_ms is not None and scenario != "comparison":
+                    candles = await public_trade_chart(getattr(request.app.state, "runtime", None), chart,
+                        opened_ms, closed_ms, include_addons=scenario == "tp75_addons",
+                        classic=scenario == "tp200", now=time.time())
+                else:
+                    candles = (await comparison_chart(chart) if scenario == "comparison"
+                               else await tp75_chart(chart, include_addons=scenario == "tp75_addons", classic=scenario == "tp200"))
                 if candles is not None:
                     return JSONResponse(candles)
             return _error_response(404, "not_found", "No chart for this day")

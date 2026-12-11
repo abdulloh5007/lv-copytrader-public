@@ -137,7 +137,28 @@ def test_widget_escapes_untrusted_values_and_includes_complete_status():
         for token in ("XAUUSDm", "TP1", "ОШИБКА"):
             if token in html_to_plain(body):
                 assert token in widget
-    assert "&lt;script&gt;" in build_notification_widget(n.render_rejected(message="<script>alert(1)</script>"))
+    assert "&lt;script&gt;" in build_notification_widget(n.render_rejected(message="<script>alert(1)</script>", locale="en"))
+
+
+async def test_bot_can_use_russian_while_the_site_remains_english(data_dir):
+    from app.db import init_db, session_scope, set_setting
+
+    await init_db()
+    async with session_scope() as session:
+        await set_setting(session, "ui.locale", "en")
+        await set_setting(session, "notifier.locale", "ru")
+    n = notifier()
+    assert (await n._load_config()).locale == "ru"
+    skip = n.render_skipped(reason="price no longer meets the daily sizing risk limit")
+    assert "Возможный убыток по стопу превысил допустимый лимит" in skip
+    assert "risk limit" not in skip
+    error = n.render_rejected(action="place_pending", retcode=10016,
+                              retcode_name="TRADE_RETCODE_INVALID_STOPS", message="invalid stops")
+    assert "Брокер отклонил стоп-лосс или тейк-профит" in error
+    assert "10016" not in error and "INVALID_STOPS" not in error
+    warning = n.render_attention(subject="AI signal check",
+                                 detail="The AI model was at capacity during verification. No broker order was sent.")
+    assert "проверка сигнала" in warning and "ИИ перегружен" in warning
 
 
 async def _config():
@@ -182,14 +203,14 @@ async def test_only_skipped_entry_not_noise_sends_one_status(data_dir, case):
     n = notifier(); sent = []
     n.fire = lambda *a, **kw: sent.append((a, kw))
     runtime.notifier = n
-    provider = _ScriptedProvider('no' if case == 'ai_no' else 'yes')
+    provider = _ScriptedProvider('no' if case in ('ai_no', 'noise') else 'yes')
     _install_provider(runtime, provider)
     text = 'Good morning' if case == 'noise' else '84-86 buy zone'
     _, row_id = await _seed(text, message_id=7010)
     result = await _drive(runtime, provider, row_id)
     assert result['decision'] == 'ignored' and not broker.positions
     if case == 'noise':
-        assert not sent and not provider.calls
+        assert not sent and len(provider.calls) == 1
     else:
         assert len(sent) == 1 and sent[0][0][0] == 'attention'
         body = sent[0][0][1]

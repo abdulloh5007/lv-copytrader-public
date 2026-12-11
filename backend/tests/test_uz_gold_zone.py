@@ -67,6 +67,14 @@ def test_market_and_personal_entry_recognize_channel_stop():
     assert parsed.kind == 'entry' and parsed.side == 'sell' and parsed.sl == 2390
 
 
+def test_market_protection_edit_expands_only_an_anchored_stop():
+    text = 'GOLD SELL NOW SL 80'
+    assert parse_uz_gold_post(text, quote=3773).sl is None
+    parsed = parse_uz_gold_post(text, quote=3773, short_stop_reference=3773)
+    assert parsed.kind == 'entry' and parsed.sl == 3780
+    assert parse_uz_gold_post(text, quote=3730, short_stop_reference=3730).reason == 'ambiguous_stop'
+
+
 def test_conflicting_full_prices_or_instrument_are_rejected():
     assert parse_uz_gold_post('3813-08 buy zone TP 4833 TP 4853', quote=3810).reason == 'ambiguous_or_contradictory_target'
     assert parse_uz_gold_post('4103-07 sell zone TP 4092 TP 4982', quote=4105).kind == 'invalid'

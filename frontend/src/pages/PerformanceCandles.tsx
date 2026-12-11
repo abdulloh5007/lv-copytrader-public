@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 
 type Candle = [at: number, open: number, high: number, low: number, close: number];
-type Quotes = { interval: number; bid: Candle[]; ask: Candle[] };
+type Quotes = { interval: number; bid: Candle[]; ask: Candle[]; live?: boolean; after?: number | null };
 type Level = { label: string; price: number; kind: 'entry' | 'sl' | 'tp' };
 export type ComparisonTrade = {
   side: string; entry: number; opened_at: number; sl: number; tp: number | null; best_pips: number;
@@ -11,6 +11,7 @@ export type ComparisonTrade = {
 type Props = {
   day: string; scenario?: "tp75" | "tp75_addons" | "tp200"; trade: ComparisonTrade; heading: string; enter: string; exit: string;
   loading: string; noQuotes: string; price: Intl.NumberFormat; time: Intl.DateTimeFormat;
+  fillingCandles: string; availableCandles: string;
   zoomIn: string; zoomOut: string; reset: string;
 };
 type View = { start: number; span: number };
@@ -20,7 +21,7 @@ const height = 300;
 const plot = { left: 11, right: width - 60, top: 13, bottom: height - 26 };
 const plotWidth = plot.right - plot.left;
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
-const spanLimit = (span: number, total: number) => clamp(span, Math.min(6, total), Math.min(180, total));
+const spanLimit = (span: number, total: number) => clamp(span, Math.min(6, total), total);
 
 function limitView(start: number, span: number, total: number): View {
   const size = spanLimit(span, total);
@@ -29,13 +30,14 @@ function limitView(start: number, span: number, total: number): View {
 
 const quoteCache = new Map<string, { expires: number; request: Promise<Quotes> }>();
 
-function loadQuotes(day: string, scenario?: Props["scenario"]) {
-  const key = scenario ? `${day}:${scenario}` : day;
+function loadQuotes(day: string, scenario: Props["scenario"], opened: number, closed?: number) {
+  const query = new URLSearchParams({ chart: day, opened_ms: String(Math.round(opened * 1000)) });
+  if (scenario) query.set('scenario', scenario);
+  if (closed !== undefined) query.set('closed_ms', String(Math.round(closed * 1000)));
+  const key = query.toString();
   const cached = quoteCache.get(key);
   if (cached && cached.expires > Date.now()) return cached.request;
-  const query = new URLSearchParams({ chart: day });
-  if (scenario) query.set('scenario', scenario);
-  const request = fetch('/api/performance?' + query, { credentials: 'omit' })
+  const request = fetch('/api/performance?' + key, { credentials: 'omit' })
     .then(response => {
       if (!response.ok) throw new Error(String(response.status));
       return response.json() as Promise<Quotes>;
@@ -44,6 +46,10 @@ function loadQuotes(day: string, scenario?: Props["scenario"]) {
       throw error;
     });
   quoteCache.set(key, { expires: Date.now() + 30_000, request });
+  if (quoteCache.size > 64) {
+    const oldest = quoteCache.keys().next().value;
+    if (oldest !== undefined) quoteCache.delete(oldest);
+  }
   return request;
 }
 
@@ -51,43 +57,60 @@ export default function PerformanceCandles(props: Props) {
   const { day, scenario, trade, loading, noQuotes } = props;
   const [quotes, setQuotes] = useState<Quotes>();
   const [failed, setFailed] = useState(false);
+  const opened = trade.opened_at;
+  const closed = trade.result?.at;
 
   useEffect(() => {
     let active = true;
-    loadQuotes(day, scenario).then(data => { if (active) setQuotes(data); })
-      .catch(() => { if (active) setFailed(true); });
-    return () => { active = false; };
-  }, [day, scenario]);
+    let timer: number;
+    async function refresh() {
+      try {
+        const data = await loadQuotes(day, scenario, opened, closed);
+        if (!active) return;
+        setQuotes(data);
+        setFailed(false);
+        if (!data.live) return;
+      } catch {
+        if (!active) return;
+        setFailed(true);
+      }
+      timer = window.setTimeout(refresh, 30_000);
+    }
+    void refresh();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [day, scenario, opened, closed]);
 
   if (!quotes) return <p role="status">{failed ? noQuotes : loading}</p>;
   const series = trade.side === 'sell' ? quotes.ask : quotes.bid;
   const interval = quotes.interval;
-  const windowStart = Math.floor(trade.opened_at / interval) * interval - 15 * 60;
-  const windowEnd = trade.result ? trade.result.at + 15 * 60 : Infinity;
-  const candles = series.filter(([stamp]) => windowStart <= stamp && stamp <= windowEnd);
-  if (!candles.length) return <p>{noQuotes}</p>;
-  return <CandlePlot {...props} candles={candles} interval={interval} />;
+  if (!series.length) return <p>{noQuotes}</p>;
+  const after = quotes.after;
+  return <>
+    <CandlePlot {...props} candles={series} interval={interval} />
+    {after != null && after < 20 && <p className="performance__chart-values" role="status">
+      {(quotes.live ? props.fillingCandles : props.availableCandles).replace('{count}', String(after))}
+    </p>}
+  </>;
 }
 
 function CandlePlot({ candles, interval, trade, heading, enter, exit, price, time, zoomIn, zoomOut, reset }: Props & {
   candles: Candle[]; interval: number;
 }) {
   const total = candles.length;
-  const exitAt = trade.result?.at;
-  const exitIndex = exitAt === undefined ? -1 : candles.findIndex(([at]) => at + interval > exitAt);
-  const initial = limitView(0, Math.max(56, exitIndex + 6), total);
-  const [view, setView] = useState(initial);
+  const initial = { start: 0, span: total };
+  const [zoomedView, setView] = useState<View>();
   const [selected, setSelected] = useState<number>();
   const svg = useRef<SVGSVGElement>(null);
   const pointers = useRef(new Map<number, Pointer>());
   const clip = useId();
-  const { start, span } = view;
+  const { start, span } = zoomedView ? limitView(zoomedView.start, zoomedView.span, total) : initial;
   const lower = Math.floor(start);
   const visible = candles.slice(lower, Math.ceil(start + span));
 
   function adjust(factor: number, oldAnchor = .5, newAnchor = oldAnchor) {
     setSelected(undefined);
-    setView(previous => {
+    setView(saved => {
+      const previous = saved ?? initial;
       const size = spanLimit(previous.span * factor, total);
       return limitView(previous.start + previous.span * oldAnchor - size * newAnchor, size, total);
     });
@@ -106,7 +129,8 @@ function CandlePlot({ candles, interval, trade, heading, enter, exit, price, tim
       if (chartX < plot.left || chartX > plot.right) return;
       event.preventDefault();
       setSelected(undefined);
-      setView(previous => {
+      setView(saved => {
+        const previous = saved ?? { start: 0, span: total };
         if (!event.ctrlKey && Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
           return limitView(previous.start + event.deltaX * previous.span / bounds.width, previous.span, total);
         }
@@ -123,8 +147,8 @@ function CandlePlot({ candles, interval, trade, heading, enter, exit, price, tim
   const levels: Level[] = [{ label: enter, price: trade.entry, kind: 'entry' }, { label: 'SL', price: trade.sl, kind: 'sl' }];
   if (trade.tp !== null) levels.push({ label: 'TP', price: trade.tp, kind: 'tp' });
   const prices = [...levels.map(level => level.price), ...(trade.result ? [trade.result.price] : [])];
-  const min = Math.min(...prices, ...visible.map(candle => candle[3]));
-  const max = Math.max(...prices, ...visible.map(candle => candle[2]));
+  const min = visible.reduce((value, candle) => Math.min(value, candle[3]), Math.min(...prices));
+  const max = visible.reduce((value, candle) => Math.max(value, candle[2]), Math.max(...prices));
   const pad = Math.max((max - min) * .12, .001);
   const step = plotWidth / span;
   const x = (index: number) => plot.left + (index - start + .5) * step;
@@ -151,10 +175,12 @@ function CandlePlot({ candles, interval, trade, heading, enter, exit, price, tim
     <div className="performance__chart-viewport" tabIndex={0} aria-label={heading} onKeyDown={event => {
       if (event.key === '+' || event.key === '=') adjust(.8);
       else if (event.key === '-') adjust(1.25);
-      else if (event.key === '0') setView(initial);
+      else if (event.key === '0') setView(undefined);
       else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-        setView(previous => limitView(previous.start + (event.key === 'ArrowLeft' ? -1 : 1) * previous.span * .12,
-          previous.span, total));
+        setView(saved => {
+          const previous = saved ?? initial;
+          return limitView(previous.start + (event.key === 'ArrowLeft' ? -1 : 1) * previous.span * .12, previous.span, total);
+        });
       } else return;
       event.preventDefault();
     }}>
@@ -187,7 +213,10 @@ function CandlePlot({ candles, interval, trade, heading, enter, exit, price, tim
           } else {
             // Retain movement past the plot edge while the pointer is captured.
             const change = (oldA.x - newA.x) * width / (bounds.width * plotWidth);
-            setView(previous => limitView(previous.start + change * previous.span, previous.span, total));
+            setView(saved => {
+              const previous = saved ?? initial;
+              return limitView(previous.start + change * previous.span, previous.span, total);
+            });
           }
         }}
         onLostPointerCapture={event => { pointers.current.delete(event.pointerId); }}
@@ -239,7 +268,7 @@ function CandlePlot({ candles, interval, trade, heading, enter, exit, price, tim
     </div>
     <div className="performance__chart-controls">
       <button type="button" aria-label={zoomOut} disabled={span >= spanLimit(total, total)} onClick={() => adjust(1.3)}>−</button>
-      <button type="button" aria-label={reset} onClick={() => { setView(initial); setSelected(undefined); }}>↺</button>
+      <button type="button" aria-label={reset} onClick={() => { setView(undefined); setSelected(undefined); }}>↺</button>
       <button type="button" aria-label={zoomIn} disabled={span <= Math.min(6, total)} onClick={() => adjust(.77)}>+</button>
     </div>
     {current && <p className="performance__chart-values">{time.format(current[0] * 1000)}

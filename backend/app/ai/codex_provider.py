@@ -21,6 +21,7 @@ from app.errors import ProviderError
 from app.util.logging import redact
 
 _MODEL = 'gpt-6.1-terra'
+SIGNAL_FALLBACK_MODEL = 'gpt-6-luna'
 _URL = 'ws://127.0.0.1:18477'
 
 
@@ -29,8 +30,10 @@ def _turn_failure(turn: dict[str, Any], *, after_tool: bool) -> ProviderError:
     error = turn.get('error')
     if isinstance(error, dict):
         raw = str(error.get('message') or error.get('code') or '')
+        info = error.get('codexErrorInfo')
     else:
         raw = str(error or '')
+        info = None
     message = ' '.join(redact(raw).split())[:400]
     low = raw.lower()
     if after_tool:
@@ -39,7 +42,7 @@ def _turn_failure(turn: dict[str, Any], *, after_tool: bool) -> ProviderError:
         kind = 'rate_limit'
     elif any(x in low for x in ('unauthorized', 'unauthenticated', 'authentication', 'expired token', '401', '403')):
         kind = 'auth'
-    elif any(x in low for x in ('overloaded', '503', '502', '504', '500')):
+    elif info == 'serverOverloaded' or any(x in low for x in ('at capacity', 'overloaded', '503', '502', '504', '500')):
         kind = 'overloaded'
     else:
         kind = 'transport'
@@ -152,15 +155,16 @@ class CodexProvider:
                     items.append({'type': 'text', 'text': '[tool result] '+str(block.get('content') or ''), 'text_elements': []})
         return items or [{'type': 'text', 'text': '(empty)', 'text_elements': []}]
 
-    async def _start(self, system: str, messages: list[dict[str, Any]], tools: list[ToolSpec], model: str) -> _Turn:
-        if model != _MODEL:
+    async def _start(self, system: str, messages: list[dict[str, Any]], tools: list[ToolSpec], model: str,
+                     *, signal_check: bool = False) -> _Turn:
+        if model != _MODEL and not (signal_check and model == SIGNAL_FALLBACK_MODEL):
             raise ProviderError('unsupported Codex model', kind='not_found')
         try:
             token = self.token_file.read_text(encoding='utf-8').strip()
             if not token:
                 raise ValueError('empty local access token')
             ws = await websockets.connect(_URL, additional_headers={'Authorization': 'Bearer '+token},
-                                          proxy=None, open_timeout=10, max_size=16*1024*1024)
+                                          proxy=None, open_timeout=10, close_timeout=2, max_size=16*1024*1024)
         except Exception as exc:
             raise ProviderError('local Codex service is unavailable', kind='transport') from exc
         state = _Turn(ws=ws, thread_id='', allowed={spec.name for spec in tools})
@@ -177,7 +181,7 @@ class CodexProvider:
             })
             state.thread_id = str(opened['thread']['id'])
             await self._request(state, 3, 'turn/start', {
-                'threadId': state.thread_id, 'model': model, 'effort': self.effort,
+                'threadId': state.thread_id, 'model': model, 'effort': 'low' if signal_check else self.effort,
                 'environments': [], 'input': self._inputs(messages),
             })
             return state
@@ -196,7 +200,8 @@ class CodexProvider:
             state = None
         if state is None:
             try:
-                state = await self._start(system, messages, tools, model)
+                state = await self._start(system, messages, tools, model,
+                                          signal_check=not tools and capabilities.source == 'triage')
                 self._turns[task] = state
             except ProviderError:
                 raise
@@ -251,6 +256,11 @@ class CodexProvider:
                 elif method and event.get('id') is not None:
                     # No terminal, approvals, filesystem, or additional tools.
                     await state.ws.send(json.dumps({'id': event['id'], 'error': {'code': -32601, 'message': 'Request denied'}}))
+                elif (method == 'error' and not state.allowed and params.get('threadId') == state.thread_id
+                      and params.get('willRetry') is True):
+                    failure = _turn_failure(params, after_tool=False)
+                    if failure.kind == 'overloaded':
+                        raise failure
                 elif method == 'turn/completed':
                     turn = params.get('turn') or {}
                     status = turn.get('status')
@@ -268,4 +278,5 @@ class CodexProvider:
             raise
         except Exception as exc:
             await self.close_current()
-            raise ProviderError('local Codex connection failed', kind='unknown' if state.resumed_after_tool else 'transport') from exc
+            raise ProviderError(f'local Codex connection failed ({type(exc).__name__})',
+                                kind='unknown' if state.resumed_after_tool else 'transport') from exc

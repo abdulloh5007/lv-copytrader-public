@@ -111,6 +111,7 @@ async def wait_for_gold_entry(attempt, *, wait_seconds: float, sleep=None, monot
     """
     import asyncio
     import time
+    from app.trading.daily_gold_size import GOLD_RISK_CHANGED
 
     if (isinstance(wait_seconds, bool) or not isinstance(wait_seconds, (int, float))
             or not math.isfinite(wait_seconds) or not 0 <= wait_seconds <= 900):
@@ -124,7 +125,8 @@ async def wait_for_gold_entry(attempt, *, wait_seconds: float, sleep=None, monot
                     'gold channel add-on refused: quote_outside_addon_zone'}
     while (result.get('ok') is False
            and result.get('stage') == 'channel_profile'
-           and result.get('message') in safe_reasons):
+           and (result.get('message') in safe_reasons or
+                (result.get('message') == GOLD_RISK_CHANGED and result.get('pre_send_quote_risk') is True))):
         remaining = deadline - monotonic()
         if remaining <= 0:
             break

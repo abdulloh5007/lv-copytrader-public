@@ -27,25 +27,26 @@ type Tp75Day = {
   signals: Tp75Signal[]; addons_net?: number;
   counts?: { opened: number; open: number; closed: number; wins: number; losses: number; stops: number };
 };
-type PaperScenario = 'tp75' | 'tp75_addons' | 'tp200';
-type Scenario = 'actual' | 'comparison' | PaperScenario;
+type ClassicScale = { scale: number; starting_balance: number };
+type PaperScenario = 'tp75' | 'tp200' | 'tp200_small';
+type Scenario = 'actual' | PaperScenario;
 type Day = {
   date: string; net: number; positions: number; wins: number; losses: number;
   stops: number; opened: number; unknown: number; state: string; level?: number; weekend: boolean;
   goal_reached?: boolean;
   simulation?: { gross: number; closed: number; open: number };
   reviews?: ExitReview[];
-  comparison?: { target: number; opened: ComparisonTrade[]; reached: boolean; pip: number };
   tp75?: Tp75Day;
-  tp75_addons?: Tp75Day;
   tp200?: Tp75Day;
 };
 type Period = {
   start: string; end: string; net: number; active_days: number; win_days: number;
   loss_days: number; unknown: number; days: Day[];
 };
-type Snapshot = { today: string; currency: string; timezone: string; tp75_start?: string | null; tp75_addons_start?: string | null;
-  tp200_start?: string; tp200_through?: string | null; tp200_history?: Period; week: Period; month: Period };
+type Snapshot = { today: string; currency: string; timezone: string; tp75_start?: string | null;
+  tp200_start?: string; tp200_through?: string | null;
+  tp200_small?: ClassicScale;
+  balances?: Partial<Record<Exclude<Scenario, 'tp200_small'>, number | null>>; week: Period; month: Period };
 
 const copy = {
   ru: {
@@ -64,17 +65,19 @@ const copy = {
     gross: 'Оценка от цены входа до издержек', unhit: 'Уровень пока не сработал', mark: 'Оценка по последней котировке',
     close: 'Закрытие по команде', progress: 'Канал сообщил', observed: 'От нашего входа на момент получения',
     voice: 'Есть голосовые сообщения без расшифровки. В расчёт вошли текстовые команды.',
-    actualTab: '0,01 · Факт', comparisonTab: '0,02 · Симуляция', comparisonLevels: 'Дневная цель 20% · SL 75 пипсов',
-    comparisonGross: 'Оценка до издержек', comparisonBest: 'Максимум в плюс до выхода', noQuotes: 'Пока нет котировок',
-    elapsed: 'Через {time} после входа', minute: 'мин', second: 'сек',
+    actualTab: '0,01 · Факт', tp200SmallTab: 'TP200 · 0,02 · Симуляция',
+    noQuotes: 'Пока нет котировок',
+    fillingCandles: 'Свечи после выхода ещё формируются ({count} из 20). График обновится автоматически.',
+    availableCandles: 'После выхода доступны {count} из 20 свечей.',
     noComparison: 'За этот день пока нет расчётов.', noOutcome: 'SL или TP ещё не сработал',
     dayTarget: 'Цель дня', candleChart: 'График сделки', enter: 'Вход', exit: 'Выход',
-    scenario: 'Режим статистики', tp75Tab: '$1 000 · TP75 без доливок', tp75AddonsTab: '$1 000 · TP75 с доливками',
+    scenario: 'Режим статистики', tp75Tab: '$1 000 · TP75 без доливок',
     addon: 'Доливка', addonsResult: 'Результат доливок',
     tp75Levels: 'Цель 10% · Лот и TP1 по остатку · SL 50 пипсов',
-    tp200Tab: 'TP200 · 2 × 0,10', tp200Levels: 'TP1 200 · SL 100 пипсов · Трейлинг', historyDays: '14 дней',
+    tp200Tab: 'TP200 · 2 × 0,10', tp200Levels: 'TP1 200 · SL 100 пипсов · Трейлинг',
     channelClose: 'Закрытие по команде канала',
     openingBalance: 'На начало дня', paperBalance: 'Текущий баланс', order: 'Ордер', lot: 'лот',
+    endingBalance: 'Баланс по итогам дня', periodResult: 'За период',
     initialStop: 'Начальный SL', activeStop: 'Текущий SL', stopHistory: 'Переносы стопа',
     pendingLimit: 'Лимитка ждёт входа', cancelledLimit: 'Лимитка отменена',
     fees: 'Комиссия', exitLevel: 'Уровень',
@@ -99,17 +102,19 @@ const copy = {
     gross: 'Estimated from entry before costs', unhit: 'Level has not triggered', mark: 'Marked at the latest quote',
     close: 'Closed on instruction', progress: 'Channel reported', observed: 'From our entry at receipt',
     voice: 'Some voice messages have no transcript. This review uses written instructions.',
-    actualTab: '0.01 · Actual', comparisonTab: '0.02 · Simulation', comparisonLevels: '20% daily goal · 75-pip SL',
-    comparisonGross: 'Estimated before costs', comparisonBest: 'Best move before exit', noQuotes: 'Waiting for quotes',
-    elapsed: '{time} after entry', minute: 'min', second: 'sec',
+    actualTab: '0.01 · Actual', tp200SmallTab: 'TP200 · 0.02 · Simulation',
+    noQuotes: 'Waiting for quotes',
+    fillingCandles: 'Candles after exit are still forming ({count} of 20). The chart updates automatically.',
+    availableCandles: '{count} of 20 candles after exit are available.',
     noComparison: 'No simulations for this day yet.', noOutcome: 'No SL or TP hit yet',
     dayTarget: 'Daily goal', candleChart: 'Trade chart', enter: 'Entry', exit: 'Exit',
-    scenario: 'Performance mode', tp75Tab: '$1,000 · TP75', tp75AddonsTab: '$1,000 · TP75 with add-ons',
+    scenario: 'Performance mode', tp75Tab: '$1,000 · TP75',
     addon: 'Add-on', addonsResult: 'Add-on P&L',
     tp75Levels: '10% daily goal · Adaptive size and TP1 · 50-pip SL',
-    tp200Tab: 'TP200 · 2 × 0.10', tp200Levels: '200-pip TP1 · 100-pip SL · Trailing stop', historyDays: '14 days',
+    tp200Tab: 'TP200 · 2 × 0.10', tp200Levels: '200-pip TP1 · 100-pip SL · Trailing stop',
     channelClose: 'Closed on channel instruction',
     openingBalance: 'Day opening balance', paperBalance: 'Current balance', order: 'Order', lot: 'lot',
+    endingBalance: 'Day closing balance', periodResult: 'Period result',
     initialStop: 'Initial SL', activeStop: 'Current SL', stopHistory: 'Stop adjustments',
     pendingLimit: 'Limit entry pending', cancelledLimit: 'Limit order cancelled',
     fees: 'Commission', exitLevel: 'Level',
@@ -134,17 +139,19 @@ const copy = {
     gross: 'Kirish narxidan xarajatlargacha taxmin', unhit: 'Darajaga hali yetilmadi', mark: 'Oxirgi kotirovka bo‘yicha baho',
     close: 'Ko‘rsatma bo‘yicha yopildi', progress: 'Kanal xabar berdi', observed: 'Xabar kelganida kirish narximizdan',
     voice: 'Ayrim ovozli xabarlar matnga o‘girilmagan. Hisobda yozma ko‘rsatmalar ishlatilgan.',
-    actualTab: '0,01 · Amalda', comparisonTab: '0,02 · Simulyatsiya', comparisonLevels: 'Kunlik maqsad 20% · SL 75 pips',
-    comparisonGross: 'Xarajatlardan oldingi taxmin', comparisonBest: 'Chiqishgacha eng katta ijobiy harakat', noQuotes: 'Kotirovkalar kutilmoqda',
-    elapsed: 'Kirishdan {time} keyin', minute: 'daq', second: 'soniya',
+    actualTab: '0,01 · Amalda', tp200SmallTab: 'TP200 · 0,02 · Simulyatsiya',
+    noQuotes: 'Kotirovkalar kutilmoqda',
+    fillingCandles: 'Chiqishdan keyingi shamlar shakllanmoqda ({count}/20). Grafik avtomatik yangilanadi.',
+    availableCandles: 'Chiqishdan keyin 20 ta shamdan {count} tasi mavjud.',
     noComparison: 'Bu kun uchun hozircha hisob-kitob yo‘q.', noOutcome: 'SL yoki TP hali ishlamadi',
     dayTarget: 'Kunlik maqsad', candleChart: 'Savdo grafigi', enter: 'Kirish', exit: 'Chiqish',
-    scenario: 'Statistika rejimi', tp75Tab: '$1 000 · TP75', tp75AddonsTab: '$1 000 · TP75 qo‘shimcha kirish bilan',
+    scenario: 'Statistika rejimi', tp75Tab: '$1 000 · TP75',
     addon: 'Qo‘shimcha kirish', addonsResult: 'Qo‘shimcha kirishlar natijasi',
     tp75Levels: 'Kunlik maqsad 10% · Lot va TP1 qoldiqqa mos · SL 50 pips',
-    tp200Tab: 'TP200 · 2 × 0,10', tp200Levels: 'TP1 200 · SL 100 pips · Treyling', historyDays: '14 kun',
+    tp200Tab: 'TP200 · 2 × 0,10', tp200Levels: 'TP1 200 · SL 100 pips · Treyling',
     channelClose: 'Kanal buyrug‘i bilan yopildi',
     openingBalance: 'Kun boshidagi balans', paperBalance: 'Joriy balans', order: 'Order', lot: 'lot',
+    endingBalance: 'Kun yakunidagi balans', periodResult: 'Davr natijasi',
     initialStop: 'Dastlabki SL', activeStop: 'Joriy SL', stopHistory: 'Stop o‘zgarishlari',
     pendingLimit: 'Limit orderi kirishni kutmoqda', cancelledLimit: 'Limit orderi bekor qilindi',
     fees: 'Komissiya', exitLevel: 'Daraja',
@@ -158,7 +165,8 @@ const copy = {
 const asDate = (day: string) => new Date(`${day}T00:00:00Z`);
 const weekday = (day: string) => (asDate(day).getUTCDay() + 6) % 7;
 const TABS = ['week', 'month'] as const;
-const SCENARIOS = ['actual', 'comparison', 'tp75', 'tp75_addons', 'tp200'] as const;
+const SCENARIOS = ['actual', 'tp75', 'tp200', 'tp200_small'] as const;
+const TP200_SMALL_STARTING_BALANCE = 100;
 
 function segmentStyle(count: number, selected: number): CSSProperties {
   return { '--segments': count, '--segment': selected } as CSSProperties;
@@ -181,24 +189,58 @@ function periodTotals(days: Day[]) {
   };
 }
 
-function comparisonDays(days: Day[], mode: Exclude<Scenario, 'actual'>, paperStart?: string | null, through?: string | null) {
+const roundMoney = (value: number) => Math.sign(value) * Math.round(Math.abs(value) * 100 + 1e-8) / 100;
+
+function scaledBalance(balance: number, sizing: ClassicScale) {
+  const fullSizeProfit = balance - sizing.starting_balance;
+  return roundMoney(TP200_SMALL_STARTING_BALANCE + fullSizeProfit * sizing.scale);
+}
+
+// Fixed TP200 sizing does not affect entries or exits. Share the quote replay for both lot sizes.
+function paperDayFor(day: Day, mode: PaperScenario, sizing?: ClassicScale): Tp75Day | undefined {
+  const source = mode === 'tp75' ? day.tp75 : day.tp200;
+  if (mode !== 'tp200_small' || !source) return source;
+  if (!sizing) return undefined;
+  const scale = sizing.scale;
+  return {
+    ...source,
+    opening: scaledBalance(source.opening, sizing),
+    balance: scaledBalance(source.balance, sizing),
+    net: roundMoney(source.net * scale),
+    ...(source.addons_net !== undefined ? { addons_net: roundMoney(source.addons_net * scale) } : {}),
+    signals: source.signals.map(signal => ({
+      ...signal,
+      orders: signal.orders.map(order => ({
+        ...order,
+        lots: roundMoney(order.lots * scale),
+        result: order.result && {
+          ...order.result,
+          gross: order.result.gross * scale,
+          net: order.result.net * scale,
+          fee: order.result.fee * scale,
+        },
+      })),
+    })),
+  };
+}
+
+function paperDays(days: Day[], mode: PaperScenario, paperStart?: string | null, through?: string | null, sizing?: ClassicScale) {
   const simulated = days.map((day): Day => {
-    const isPaper = mode !== 'comparison';
-    const paper = isPaper ? day[mode] : undefined;
-    const opened = isPaper ? paper?.signals.flatMap(signal => signal.orders) ?? [] : day.comparison?.opened ?? [];
+    const paper = paperDayFor(day, mode, sizing);
+    const opened = paper?.signals.flatMap(signal => signal.orders) ?? [];
     const results = opened.flatMap(trade => trade.result ? [trade.result] : []);
     const counts = paper?.counts;
     const positionCount = counts?.closed ?? results.length;
     const openedCount = counts?.opened ?? opened.length;
-    const net = paper?.net ?? results.reduce((sum, point) => sum + Math.round(point.gross * 100), 0) / 100;
+    const net = paper?.net ?? 0;
     const stops = results.filter(point => point.cause === 'sl').length;
-    const unavailable = mode === 'tp200' ? !paper && (!through || day.date > through) : day.state === 'untracked';
+    const unavailable = mode !== 'tp75' ? !paper && (!through || day.date > through) : day.state === 'untracked';
     const state = day.state === 'future' ? day.state
-      : unavailable || (isPaper && paperStart && day.date < paperStart) ? 'untracked'
+      : unavailable || (paperStart && day.date < paperStart) ? 'untracked'
       : net > 0 ? 'win' : net < 0 ? 'loss' : positionCount ? 'flat' : (counts?.open ?? openedCount) ? 'open'
       : day.weekend ? 'weekend' : 'idle';
-    const wins = isPaper ? results.filter(point => 'net' in point && Number(point.net) > 0).length : results.length - stops;
-    const losses = isPaper ? results.filter(point => 'net' in point && Number(point.net) < 0).length : stops;
+    const wins = results.filter(point => point.net > 0).length;
+    const losses = results.filter(point => point.net < 0).length;
     return { ...day, state, net, level: undefined,
       positions: positionCount, opened: openedCount, unknown: 0, wins: counts?.wins ?? wins,
       losses: counts?.losses ?? losses, stops: counts?.stops ?? stops };
@@ -231,12 +273,10 @@ export default function Performance() {
   const [scenario, setScenario] = useState<Scenario>('actual');
   const scenarioMenu = useRef<HTMLDetailsElement>(null);
   const scenarioTrigger = useRef<HTMLElement>(null);
-  const comparison = scenario === 'comparison';
-  const paperScenario = scenario === 'actual' || scenario === 'comparison' ? undefined : scenario;
-  const classic = scenario === 'tp200';
-  const simulated = scenario !== 'actual';
-  const labels = { actual: t.actualTab, comparison: t.comparisonTab, tp75: t.tp75Tab,
-    tp75_addons: t.tp75AddonsTab, tp200: t.tp200Tab };
+  const paperScenario = scenario === 'actual' ? undefined : scenario;
+  const classic = scenario === 'tp200' || scenario === 'tp200_small';
+  const simulated = Boolean(paperScenario);
+  const labels = { actual: t.actualTab, tp75: t.tp75Tab, tp200: t.tp200Tab, tp200_small: t.tp200SmallTab };
   const [tab, setTab] = useState<'week' | 'month'>('week');
   const [selected, setSelected] = useState<string>();
   const [monthWeek, setMonthWeek] = useState<number>();
@@ -269,18 +309,19 @@ export default function Performance() {
     return () => document.removeEventListener('pointerdown', closeOutside);
   }, []);
 
-  const paperStart = classic ? snapshot?.tp200_start : paperScenario === 'tp75_addons' ? snapshot?.tp75_addons_start : snapshot?.tp75_start;
-  const period = classic && tab === 'month' ? snapshot?.tp200_history : snapshot?.[tab];
-  const days = period ? (scenario === 'actual' ? period.days : comparisonDays(period.days, scenario, paperStart, snapshot?.tp200_through)) : [];
+  const sizing = snapshot?.tp200_small;
+  const paperStart = classic ? snapshot?.tp200_start : snapshot?.tp75_start;
+  const period = snapshot?.[tab];
+  const days = period ? (paperScenario ? paperDays(period.days, paperScenario, paperStart, snapshot?.tp200_through, sizing) : period.days) : [];
   const weeks = calendarWeeks(days);
-  const hasMonthWeeks = !classic && tab === 'month';
+  const hasMonthWeeks = tab === 'month';
   const monthWeeks = hasMonthWeeks ? weeks : [];
   const chosenWeek = hasMonthWeeks && monthWeek !== undefined ? monthWeeks[monthWeek] : undefined;
   const visible = chosenWeek ? [chosenWeek] : weeks;
   const cells = visible.flat();
   const visibleDays = cells.filter((item): item is Day => item !== null);
   const inactive = new Set(period?.days.filter(item => item.weekend && !item.positions && !item.opened
-    && !item.comparison?.opened.length && !item.tp75?.signals.length && !item.tp75_addons?.signals.length
+    && !item.tp75?.signals.length
     && !item.tp200?.signals.length && !(item.simulation?.closed || item.simulation?.open)).map(item => item.date));
   const selectable = visibleDays.filter(item => !inactive.has(item.date));
   const todayVisible = visibleDays.some(item => item.date === snapshot?.today);
@@ -290,10 +331,18 @@ export default function Performance() {
     ?? (classic ? available.filter(item => item.positions || item.opened).at(-1) ?? available.at(-1)
       : todayVisible ? available.at(-1) : available[0])
     ?? selectable[0];
-  const paperDay = day && paperScenario ? day[paperScenario] : undefined;
+  const paperDay = day && paperScenario ? paperDayFor(day, paperScenario, sizing) : undefined;
   const dayIndex = day ? cells.indexOf(day) : 0;
   const totals = simulated || chosenWeek ? periodTotals(visibleDays) : period;
   const money = new Intl.NumberFormat(locale, { style: 'currency', currency: paperScenario ? 'USD' : snapshot?.currency ?? 'USD', signDisplay: 'exceptZero' });
+  const balanceCurrency = paperScenario ? 'USD' : snapshot?.currency ?? 'USD';
+  const formatBalance = (value: number, mode: Scenario = scenario) => new Intl.NumberFormat(locale, {
+    style: 'currency', currency: mode === 'actual' ? snapshot?.currency ?? 'USD' : 'USD',
+  }).format(value);
+  const fullBalance = snapshot?.balances?.tp200;
+  const balances = { ...snapshot?.balances,
+    tp200_small: fullBalance == null || !sizing ? null : scaledBalance(fullBalance, sizing) };
+  const balance = balances[scenario];
   const dayAmount = new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 2, signDisplay: 'exceptZero' });
   const longDate = new Intl.DateTimeFormat(locale, { dateStyle: 'long', timeZone: 'UTC' });
   const dateRange = new Intl.DateTimeFormat(locale, { day: 'numeric', month: 'long', timeZone: 'UTC' });
@@ -301,7 +350,6 @@ export default function Performance() {
   const shortDay = new Intl.DateTimeFormat(locale, { weekday: 'short', timeZone: 'UTC' });
   const quoteTime = new Intl.DateTimeFormat(locale, { timeStyle: 'short', timeZone: snapshot?.timezone ?? 'Asia/Tashkent' });
   const tradeTime = new Intl.DateTimeFormat(locale, { timeStyle: 'medium', timeZone: snapshot?.timezone ?? 'Asia/Tashkent' });
-  const whole = new Intl.NumberFormat(locale, { maximumFractionDigits: 0 });
   const price = new Intl.NumberFormat(locale, { maximumFractionDigits: 3 });
   const stateText = (item: Day) => item.state === 'future' ? t.future
     : item.state === 'untracked' ? t.untracked : item.state === 'weekend' ? t.weekend
@@ -313,11 +361,10 @@ export default function Performance() {
     day.simulation && day.simulation.closed > 0 && t.simulationNet.replace('{amount}', money.format(day.simulation.gross)),
     day.simulation && day.simulation.open > 0 && t.simulationOpen.replace('{count}', String(day.simulation.open)),
   ].filter(Boolean).join(' ');
-  const calendarLabel = period && (!classic && tab === 'month' && !chosenWeek
+  const calendarLabel = period && (tab === 'month' && !chosenWeek
     ? monthLabel.format(asDate(period.start))
     : dateRange.formatRange(asDate(visibleDays[0]?.date ?? period.start), asDate(visibleDays.at(-1)?.date ?? period.end)));
   const periodKey = `${scenario}-${tab}-${monthWeek ?? 'all'}`;
-  const totalLabel = comparison ? t.comparisonGross : t.net;
   const paperExit = (reason: string) => ({
     tp: 'TP1', sl: 'SL', breakeven: t.moveBreakEven,
     trailing: t.moveTrailing, day_goal: t.moveGoal, day_end: t.dayEnd,
@@ -329,39 +376,46 @@ export default function Performance() {
       {!snapshot || !period || !totals ? (
         <p className="performance__status" role="status">{failed ? t.unavailable : t.loading}</p>
       ) : <>
-        <section className="performance__summary" aria-label={totalLabel}>
-          <div className="performance__summary-bar">
-            <div className="performance__summary-label" aria-hidden="true">{totalLabel}
-              {simulated && <small className="performance__levels">{classic ? t.tp200Levels : paperScenario ? t.tp75Levels : t.comparisonLevels}</small>}
-            </div>
-            <details className="performance__mode" ref={scenarioMenu} onKeyDown={event => {
+        <section className="performance__summary" aria-label={t.title}>
+          <div className="performance__wallet" data-scenario={scenario}>
+            <div className="performance__wallet-bar">
+              <span className="performance__currency">{balanceCurrency}</span>
+              <details className="performance__mode" ref={scenarioMenu} onKeyDown={event => {
               if (event.key === 'Escape' && event.currentTarget.open) {
                 event.currentTarget.open = false;
                 scenarioTrigger.current?.focus();
               }
             }}>
               <summary ref={scenarioTrigger} aria-label={`${t.scenario} — ${labels[scenario]}`}>
-                <span>{labels[scenario]}</span>
+                <span dir="auto">{labels[scenario]}</span>
                 <svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><path d="m4 6 4 4 4-4" /></svg>
               </summary>
               <div className="performance__mode-options" role="group" aria-label={t.scenario}>
                 {SCENARIOS.map(mode => <button key={mode} type="button" aria-pressed={mode === scenario} onClick={() => {
                   setScenario(mode);
-                  if (mode === 'tp200' || classic) {
-                    setTab(mode === 'tp200' ? 'month' : 'week'); setSelected(undefined); setMonthWeek(undefined);
-                  }
                   if (scenarioMenu.current) scenarioMenu.current.open = false;
                   scenarioTrigger.current?.focus();
                 }}>
-                  {labels[mode]}
-                  {mode === scenario && <svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><path d="m3 8 3 3 7-7" /></svg>}
+                  <span dir="auto">{labels[mode]}</span>
+                  <span className="performance__option-value">
+                    {balances[mode] != null && formatBalance(balances[mode], mode)}
+                    {mode === scenario && <svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><path d="m3 8 3 3 7-7" /></svg>}
+                  </span>
                 </button>)}
               </div>
-            </details>
+              </details>
+            </div>
+            <div className="performance__wallet-body performance__swap" key={scenario}>
+              <dl className="performance__wallet-balance">
+                <dt>{t.paperBalance}</dt>
+                <dd>{balance == null ? '—' : formatBalance(balance)}</dd>
+              </dl>
+              {simulated && <p className="performance__levels">{classic ? t.tp200Levels : t.tp75Levels}</p>}
+            </div>
           </div>
           <div key={periodKey} className="performance__swap performance__summary-content">
             <dl className="performance__total">
-              <dt className="performance__sr-only">{totalLabel}</dt>
+              <dt>{t.periodResult}</dt>
               <dd data-sign={Math.sign(totals.net)}>{simulated && !visibleDays.some(item => item.positions) ? '—' : money.format(totals.net)}</dd>
             </dl>
             <dl className="performance__metrics">
@@ -372,10 +426,10 @@ export default function Performance() {
           </div>
           {totals.unknown > 0 && <p role="status">{t.unknown} ({totals.unknown})</p>}
         </section>
-        <section className="performance__calendar" aria-label={classic && tab === 'month' ? t.historyDays : t[tab]}>
+        <section className="performance__calendar" aria-label={t[tab]}>
           <div className="performance__calendar-bar">
             <h2 key={periodKey} className="performance__swap">{calendarLabel}</h2>
-            <div className="performance__segments performance__period" role="group" aria-label={`${t.week} / ${classic ? t.historyDays : t.month}`}
+            <div className="performance__segments performance__period" role="group" aria-label={`${t.week} / ${t.month}`}
               style={segmentStyle(TABS.length, TABS.indexOf(tab))}>
               <span className="performance__thumb" aria-hidden="true" />
               {TABS.map(value => (
@@ -383,7 +437,7 @@ export default function Performance() {
                   if (tab !== value) {
                     setTab(value); setSelected(undefined); setMonthWeek(undefined);
                   }
-                }}>{classic && value === 'month' ? t.historyDays : t[value]}</button>
+                }}>{t[value]}</button>
               ))}
             </div>
           </div>
@@ -436,9 +490,8 @@ export default function Performance() {
             </div>
             {!simulated && day.unknown > 0 && day.goal_reached && <p>{t.unknown} ({day.unknown})</p>}
             {day.positions || day.opened ? <dl className="performance__metrics performance__detail-metrics">
-              {(comparison ? [['TP', day.wins], ['SL', day.stops], [t.noOutcome, day.opened - day.positions]]
-                : [[t.opened, day.opened], [t.positions, day.positions], [t.positive, day.wins],
-                  [t.negative, day.losses], [t.stops, day.stops]]).map(([label, value]) => (
+              {[[t.opened, day.opened], [t.positions, day.positions], [t.positive, day.wins],
+                  [t.negative, day.losses], [t.stops, day.stops]].map(([label, value]) => (
                 <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
               ))}
             </dl> : null}
@@ -446,16 +499,11 @@ export default function Performance() {
               <h3>{t.dayNote}</h3>
               <p>{note}</p>
             </div>}
-            {comparison && day.comparison && <div className="performance__note">
-              <h3>{t.dayTarget} {money.format(day.comparison.target)}</h3>
-              {day.comparison.reached && <p>{t.goalReached}</p>}
-            </div>}
-            {comparison && !day.opened && <div className="performance__note"><p>{stateText(day)}</p></div>}
             {paperScenario && <div className="performance__note">
               {paperDay ? <>
                 {paperDay.target !== null && <h3>{t.dayTarget} {money.format(paperDay.target)}</h3>}
-                <p>{t.openingBalance} {money.format(paperDay.opening)} · {t.paperBalance} {money.format(paperDay.balance)}</p>
-                {paperScenario === 'tp75_addons' && <p>{t.addonsResult} {money.format(paperDay.addons_net ?? 0)}</p>}
+                <p>{t.openingBalance} {formatBalance(paperDay.opening)} · {day.date === snapshot.today ? t.paperBalance : t.endingBalance} {formatBalance(paperDay.balance)}</p>
+                {classic && !!paperDay.addons_net && <p>{t.addonsResult} {money.format(paperDay.addons_net)}</p>}
                 {paperDay.reached && <p>{t.paperGoal}</p>}
               </> : <p>{paperStart ? stateText(day) : t.paperPaused}</p>}
               {paperStart && day.state === 'untracked' && <p>{t.firstTracked} {longDate.format(asDate(paperStart))}</p>}
@@ -489,36 +537,13 @@ export default function Performance() {
                       {tradeTime.format(move.at * 1000)} · {paperExit(move.cause)} · {price.format(move.price)}
                     </li>)}</ul>
                   </details>}
-                  {trade && <TradeChart day={day.date} scenario={paperScenario} trade={trade} heading={t.candleChart} enter={t.enter} exit={t.exit}
-                    loading={t.loading} noQuotes={t.noQuotes} price={price} time={quoteTime}
+                  {trade && <TradeChart day={day.date} scenario={classic ? 'tp200' : 'tp75'} trade={trade} heading={t.candleChart} enter={t.enter} exit={t.exit}
+                    loading={t.loading} noQuotes={t.noQuotes} fillingCandles={t.fillingCandles} availableCandles={t.availableCandles}
+                    price={price} time={quoteTime}
                     zoomIn={t.zoomIn} zoomOut={t.zoomOut} reset={t.resetChart} />}
                 </div>;
               })}
-            </article>) : comparison ? day.comparison?.opened.map((trade, index) => {
-              const result = trade.result;
-              const elapsedSeconds = result ? Math.max(0, Math.round(result.at - trade.opened_at)) : null;
-              const elapsed = elapsedSeconds === null ? null : [
-                elapsedSeconds >= 60 ? `${whole.format(Math.floor(elapsedSeconds / 60))} ${t.minute}` : '',
-                `${whole.format(elapsedSeconds % 60)} ${t.second}`,
-              ].filter(Boolean).join(' ');
-              const pips = trade.tp === null || !day.comparison?.pip ? null : Math.abs(trade.tp - trade.entry) / day.comparison.pip;
-              return <div className="performance__review" key={`${trade.opened_at}-${index}`}>
-                <h3>{trade.side.toUpperCase()} {price.format(trade.entry)}
-                  <small>{t.enter} {tradeTime.format(trade.opened_at * 1000)}</small></h3>
-                {trade.tp !== null && pips !== null && <p>TP {price.format(trade.tp)} · {price.format(pips)} pips</p>}
-                <dl className="performance__review-rows"><div>
-                  <dt>{result ? <>{result.cause.toUpperCase()} · {price.format(result.price)} · {tradeTime.format(result.at * 1000)}</>
-                    : t.unhit}
-                    {elapsed !== null && <small>{t.elapsed.replace('{time}', elapsed)}</small>}
-                    <small>{t.comparisonBest} {price.format(trade.best_pips)} pips</small>
-                  </dt>
-                  <dd data-sign={result ? Math.sign(result.gross) : undefined}>{result ? money.format(result.gross) : '—'}</dd>
-                </div></dl>
-                <TradeChart day={day.date} trade={trade} heading={t.candleChart} enter={t.enter} exit={t.exit}
-                  loading={t.loading} noQuotes={t.noQuotes} price={price} time={quoteTime}
-                  zoomIn={t.zoomIn} zoomOut={t.zoomOut} reset={t.resetChart} />
-              </div>;
-            }) : day.reviews?.map((review, index) => {
+            </article>) : day.reviews?.map((review, index) => {
               const rows = review.last ? [
                 { label: t.fixed, point: review.fixed },
                 ...review.targets.map(target => ({ label: `TP${target.number} · ${price.format(target.price)}`, point: target.result })),

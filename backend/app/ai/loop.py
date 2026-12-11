@@ -329,6 +329,7 @@ class _AgentRun:
         self.uz_gold_live = False
         self.gold_entry_post: str | None = None
         self.gold_entry_link: str | None = None
+        self.gold_interpreted_text: str | None = None
         self.watchdog_ticket = watchdog_ticket
         self.message_row_id = message_row_id
 
@@ -354,6 +355,7 @@ class _AgentRun:
         self.triage_text: str = ""
         self.triage_image_count: int = 0
         self.triage_verdict: str | None = None
+        self.triage_failure_kind: str | None = None
         self.gold_target_source_message_id: int | None = None
         self.gold_target_context_checked = False
         #: Set once the fast path has called the broker. None when it did not run.
@@ -1305,9 +1307,15 @@ class _AgentRun:
             notifier = getattr(self.runtime, "notifier", None)
             if notifier is not None:
                 try:
-                    text = notifier.render_rejected(action="signal", signal_ref=self.signal_ref,
-                                                    message=redact(str(error)))
-                    notifier.fire("rejected", text)
+                    if self.gold_entry_post is not None and self.triage_failure_kind:
+                        detail = ("The AI model was at capacity during verification. No broker order was sent."
+                                  if self.triage_failure_kind == "overloaded" else redact(str(error)))
+                        text = notifier.render_attention(subject="AI signal check", detail=detail)
+                        notifier.fire("attention", text, link=self.gold_entry_link)
+                    else:
+                        text = notifier.render_rejected(action="signal", signal_ref=self.signal_ref,
+                                                        message=redact(str(error)))
+                        notifier.fire("rejected", text)
                 except Exception as exc:
                     log.warning("notify_run_error_failed error=%s", exc)
         await self._update_run(
@@ -1387,7 +1395,7 @@ class _AgentRun:
 
     # ---- entry point -------------------------------------------------------
 
-    async def _triage_gate(self) -> dict[str, Any] | None:
+    async def _triage_gate(self, *, interpret_gold: bool = False) -> dict[str, Any] | None:
         """Ask the configured model whether a signal post is actionable.
 
         Only ``kind="signal"`` is classified. A clear ``no`` finishes the run as ``ignored``
@@ -1413,7 +1421,7 @@ class _AgentRun:
                 channel_brief = ""
 
         recent_posts: list[dict[str, Any]] = []
-        if self.gold_entry_post is not None and self.message_row_id:
+        if self.gold_entry_post is not None and self.message_row_id and not interpret_gold:
             from datetime import timedelta
             from app.ai.uz_gold_zone import target_count
             if not target_count(self.gold_entry_post):
@@ -1452,18 +1460,55 @@ class _AgentRun:
         started = time.monotonic()
         # A worker owns one message and makes one classification call. The
         # other ingest workers remain free to process unrelated messages.
-        verdict_result = await classify_signal(
-            self.provider,
-            model=self.model or "",
-            capabilities=self.caps,
-            text=self.triage_text,
-            image_count=self.triage_image_count,
-            channel_brief=channel_brief,
-            **({"context_posts": recent_posts, "return_relation": True} if recent_posts else {}),
-        )
+        kwargs = {"model": self.model or "", "capabilities": self.caps, "text": self.triage_text,
+                  "image_count": self.triage_image_count, "channel_brief": channel_brief}
+        if interpret_gold:
+            kwargs["interpret_gold"] = True
+        context = {"context_posts": recent_posts, "return_relation": True} if recent_posts else {}
+        attempts = 1
+        tried_models = [self.model or ""]
+        if self.gold_entry_post is None:
+            verdict_result = await classify_signal(self.provider, **kwargs, **context)
+        else:
+            # This check has no tools. Switch once on a transient model failure
+            # before any broker action, inside the signal's freshness window.
+            fallback_model = self.model or ""
+            timeouts = (12, 12)
+            transient = {"transport", "timeout", "overloaded"}
+            if self.provider_kind == "codex":
+                from app.ai.codex_provider import SIGNAL_FALLBACK_MODEL
+
+                fallback_model = SIGNAL_FALLBACK_MODEL
+                timeouts = (5, 7)
+                transient.add("rate_limit")
+            self.gold_target_context_checked = bool(recent_posts)
+            verdict_result = "uncertain"
+            tried_models = []
+            for attempts, (model, timeout) in enumerate(zip((self.model or "", fallback_model), timeouts), 1):
+                tried_models.append(model)
+                try:
+                    async with asyncio.timeout(timeout):
+                        verdict_result = await classify_signal(self.provider, **(kwargs | {"model": model}),
+                                                               **(context if attempts == 1 else {}),
+                                                               raise_provider_error=True)
+                    break
+                except (ProviderError, TimeoutError) as exc:
+                    kind = exc.kind if isinstance(exc, ProviderError) else "timeout"
+                    log.warning("gold_triage_attempt_failed run_id=%s model=%s attempt=%s kind=%s error=%s",
+                                self.run_id, model, attempts, kind, redact(str(exc)) or type(exc).__name__)
+                    if attempts == 2 or kind not in transient:
+                        self.triage_failure_kind = kind
+                        break
+            if tried_models[-1] != self.model:
+                self.model = tried_models[-1]
+                await self._update_run(model=self.model)
         if isinstance(verdict_result, tuple):
-            verdict, self.gold_target_source_message_id = verdict_result
-            self.gold_target_context_checked = True
+            verdict, detail = verdict_result
+            if interpret_gold and isinstance(detail, str):
+                self.gold_interpreted_text = detail
+            elif not interpret_gold:
+                self.gold_target_source_message_id = detail if isinstance(detail, int) else None
+                self.gold_target_context_checked = True
         else:
             verdict = verdict_result
         votes = [verdict]  # Preserve the existing run-step schema for the UI.
@@ -1480,10 +1525,14 @@ class _AgentRun:
                 "max_tokens": self.max_tokens,
                 "tools": False,
                 "latency_ms": latency_ms,
+                "attempts": attempts,
+                "models_tried": tried_models,
+                "failure_kind": self.triage_failure_kind,
                 "channel_brief": bool(channel_brief.strip()),
                 "target_source_message_id": self.gold_target_source_message_id,
+                "interpreted_entry": self.gold_interpreted_text,
             },
-            ok=True,
+            ok=self.triage_failure_kind is None,
         )
         self._emit(
             events.PROVIDER_REQUEST,
@@ -1491,13 +1540,16 @@ class _AgentRun:
             model=self.model,
             iteration=0,
             latency_ms=latency_ms,
-            ok=True,
+            ok=self.triage_failure_kind is None,
             triage=True,
             verdict=verdict,
         )
         self.triage_verdict = verdict
         if not triage_is_skip(verdict):
             return None
+        if interpret_gold:
+            self.gold_entry_post = None
+            return await self._finalize(STATUS_FINISHED, decision="ignored", summary="No new verified entry.")
         summary = (
             "triage said this post is not an actionable trade instruction, so the full "
             "tool loop did not run"
@@ -1757,10 +1809,44 @@ class _AgentRun:
                    "quote": quote_info, "no_trade": True}
         await self._add_step("research_parse", name="uz_gold_zone", payload=payload, ok=True)
 
+    async def _interpret_gold_protection(self, row: Message, *, known_levels: bool) -> tuple[str, str | None] | None:
+        from app.ai.triage import classify_gold_protection
+        from app.ai.uz_gold_zone import protection_remainder
+
+        received = row.received_at
+        if (row.catchup or row.deleted_at or received is None or not re.search(r"\d", row.text or "")
+                or not (row.edit_date or row.reply_to_message_id)):
+            return None
+        if received.tzinfo is None:
+            received = received.replace(tzinfo=timezone.utc)
+        if not 0 <= time.time() - received.timestamp() <= 60:
+            return None
+        parent = row.reply_to_message_id or row.message_id
+        async with session_scope() as session:
+            original_text = await session.scalar(select(Message.text).join(Trade, Trade.message_row_id == Message.id).where(
+                Trade.signal_ref == f"SIG:{row.source_id}:{parent}", Trade.status == "open",
+                Trade.kind == "position", Trade.external.is_(False),
+                Trade.magic == self.settings.MAGIC_NUMBER,
+            ).limit(1))
+        if original_text is None:
+            return None
+        if known_levels and protection_remainder(row.text) in ("", protection_remainder(original_text)):
+            return None
+        verdict, levels = "unavailable", None
+        try:
+            if await self._resolve_provider() is None:
+                verdict, levels = await classify_gold_protection(self.provider, model=self.model or "", text=row.text)
+        except Exception as exc:
+            log.warning("gold_protection_ai_failed signal=%s error=%s", row.signal_ref, type(exc).__name__)
+        await self._add_step("provider", name="gold_protection", payload={"verdict": verdict, "levels": levels},
+                             ok=verdict in {"update", "ignored"})
+        return verdict, levels
+
     async def _run_uz_gold_signal(self, row: Message | None) -> dict[str, Any]:
         """Run the enabled gold policy with scoped deterministic broker operations."""
-        from app.ai.uz_gold_zone import (CORRECTION_RETRY_REASONS, channel_stop, entry_identity,
-                                         parse_uz_gold_post, target_count)
+        from app.ai.uz_gold_zone import (CORRECTION_RETRY_REASONS, GOLD_AI_SERVICE_ERROR, channel_stop,
+                                         entry_identity, equivalent_entry_revision, has_channel_stop,
+                                         normalize_gold_protection, parse_uz_gold_post, target_count)
         if row is None:
             return await self._finalize(STATUS_ERROR, error="gold channel message missing")
         text = str(row.text or "")
@@ -1768,6 +1854,8 @@ class _AgentRun:
         if is_addon_post(text):
             return await self._run_uz_gold_addon(row)
         parsed = parse_uz_gold_post(text, quote=None)
+        if parsed.action == "reentry_announced":
+            return await self._finalize(STATUS_FINISHED, decision="ignored", summary="No new verified entry.")
         ctx = RunContext(run_id=self.run_id, signal_ref=self.signal_ref, source_id=self.source_id,
                          message_row_id=self.message_row_id, origin="agent")
         is_be = parsed.kind == "management" and parsed.action == "break_even_request"
@@ -1794,6 +1882,9 @@ class _AgentRun:
                 ).where(Message.source_id == row.source_id, Message.message_id == row.message_id,
                         Message.id < row.id, Run.kind == "signal", Run.id != self.run_id)
                          .order_by(Run.started_at.desc()).limit(1))).scalars().first()
+                ai_failed = (previous_run is not None and previous_run.status == STATUS_ERROR
+                             and previous_run.error == GOLD_AI_SERVICE_ERROR)
+                previous_post = await session.get(Message, previous_run.message_row_id) if ai_failed else None
                 refs = await guards.chain_signal_refs(session, row.signal_ref)
                 recorded_trade = (await session.execute(select(Trade.id).where(
                     Trade.signal_ref.in_(refs)).limit(1))).scalar_one_or_none() if refs else None
@@ -1809,6 +1900,12 @@ class _AgentRun:
             posted = row.posted_at
             if posted is not None and posted.tzinfo is None:
                 posted = posted.replace(tzinfo=timezone.utc)
+            if (previous_post is not None and not previous_post.catchup and not previous_post.deleted_at
+                    and previous_post.posted_at == row.posted_at and recorded_trade is None and not live_trades
+                    and posted is not None and 0 <= now_ts - posted.timestamp() <= 60
+                    and 0 <= now_ts - int(row.edit_date) <= 60
+                    and equivalent_entry_revision(str(previous_post.text or ""), text)):
+                corrected_entry = True
             review_unverified_edit = bool(
                 earlier_id is not None and not live_trades and recorded_trade is None
                 and previous_run is not None and previous_run.status == "finished"
@@ -1842,32 +1939,51 @@ class _AgentRun:
                 notice = notifier.render_attention(subject="edited post needs review", detail=detail)
                 notifier.fire("attention", notice or detail, link=row.permalink)
             return await self._finalize(STATUS_FINISHED, decision="ignored", summary=detail)
-        is_targets = not (first_observed_edit or corrected_entry) and bool(row.edit_date or row.reply_to_message_id) and target_count(text) >= 1
+        protection_text = normalize_gold_protection(text)
+        is_targets = (not (first_observed_edit or corrected_entry)
+                      and bool(row.edit_date or row.reply_to_message_id) and target_count(protection_text) >= 1)
         is_stop = False
         invalid_stop = False
         if not (first_observed_edit or corrected_entry) and (row.edit_date or row.reply_to_message_id):
             try:
-                stop_price, stop_pips = channel_stop(text)
+                channel_stop(protection_text)
             except ValueError:
-                stop_price, stop_pips = None, None
                 invalid_stop = True
-            is_stop = stop_price is not None or stop_pips is not None
+            is_stop = has_channel_stop(protection_text)
         if invalid_stop and not is_targets:
             return await self._finalize(STATUS_ERROR, error="Invalid channel stop; existing protection was kept.")
-        if is_be or is_targets or is_stop:
+        if not (first_observed_edit or corrected_entry or is_be):
+            interpretation = await self._interpret_gold_protection(row, known_levels=is_targets or is_stop)
+            if interpretation is not None:
+                verdict, levels = interpretation
+                if not levels:
+                    summary = "No new protection instruction." if verdict == "ignored" else "AI could not verify a protection instruction."
+                    if (is_targets or is_stop) and verdict != "ignored":
+                        return await self._finalize(STATUS_ERROR, error=summary, summary=summary)
+                    return await self._finalize(STATUS_FINISHED, decision="ignored", summary=summary)
+                from dataclasses import replace
+                ctx = replace(ctx, semantic_protection_text=levels)
+        if is_be or is_targets or is_stop or ctx.semantic_protection_text:
             result = await self.runtime.executor.update_uz_gold_signal(ctx)
             await self._add_step("tool_result", name="gold_channel_update", payload={"result": result},
                                  ok=bool(result.get("ok")))
             if result.get("ok"):
-                self.write_calls += 1
+                if result.get("action") != "channel_levels" or result.get("updated") != []:
+                    self.write_calls += 1
                 return await self._finalize(STATUS_FINISHED, decision="acted", summary=str(result.get("message") or ""))
             reason = str(result.get("message") or "channel update was not applied")
-            if result.get("code") == "superseded_no_exposure" or "no live positions match" in reason:
+            if (result.get("code") in {"superseded_no_exposure", "superseded_protection"}
+                    or "no live positions match" in reason):
                 return await self._finalize(STATUS_FINISHED, decision="ignored", summary=reason)
             reason += " Check the channel and positions; the trading switch was not changed."
             self._emit(events.SYSTEM_WARNING, reason="gold_channel_update_failed", message=reason)
+            notifier = getattr(self.runtime, "notifier", None)
+            if notifier is not None:
+                notice = notifier.render_attention(subject="channel protection update", detail=reason)
+                notifier.fire("attention", notice or reason, link=row.permalink)
             return await self._finalize(STATUS_ERROR, error=reason, summary=reason)
-        if (row.edit_date and not (first_observed_edit or corrected_entry)) or row.reply_to_message_id or identity is None:
+        if ((row.edit_date and not (first_observed_edit or corrected_entry)) or row.reply_to_message_id
+                or (identity is None and (not text.strip() or row.catchup or row.deleted_at))):
             return await self._finalize(STATUS_FINISHED, decision="ignored", summary="No new verified entry.")
         self.gold_entry_post = text
         self.gold_entry_link = row.permalink
@@ -1877,11 +1993,14 @@ class _AgentRun:
         context_error = await self._build_messages(row)
         if context_error is not None:
             return await self._finalize(STATUS_ERROR, error=context_error)
-        skipped = await self._triage_gate()
+        interpret_gold = identity is None
+        skipped = await self._triage_gate(interpret_gold=interpret_gold) if interpret_gold else await self._triage_gate()
         if skipped is not None:
             return skipped
         if self.triage_verdict != "yes":
-            return await self._finalize(STATUS_ERROR, error="AI classification was uncertain or unavailable; no entry was sent")
+            reason = (GOLD_AI_SERVICE_ERROR if self.triage_failure_kind else
+                      "AI did not give a clear entry decision. No broker order was sent.")
+            return await self._finalize(STATUS_ERROR, error=reason)
         if self.gold_target_context_checked:
             from dataclasses import replace
             ctx = replace(ctx, semantic_target_message_id=self.gold_target_source_message_id,
@@ -1891,6 +2010,12 @@ class _AgentRun:
         # for individual attempts, never during the sleep between quotes.
         from app.ai.uz_gold_plan import wait_for_gold_entry
         from dataclasses import replace
+        if interpret_gold:
+            interpreted = self.gold_interpreted_text
+            identity = entry_identity(interpreted or "")
+            if identity is None:
+                return await self._finalize(STATUS_ERROR, error="AI did not verify a direction and entry zone.")
+            ctx = replace(ctx, semantic_entry_text=interpreted)
         async with session_scope() as session:
             policy = await get_setting(session, "trading.uz_gold_policy", {})
         wait_seconds = policy.get("entry_wait_seconds", 0) if isinstance(policy, dict) else 0

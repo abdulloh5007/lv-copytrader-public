@@ -6,7 +6,7 @@ import json
 import pytest
 from websockets.asyncio.server import serve
 
-from app.ai.base import Capabilities, DoneDelta, ToolCallDone, ToolSpec, text_block, tool_result_block
+from app.ai.base import Capabilities, DoneDelta, TextDelta, ToolCallDone, ToolSpec, text_block, tool_result_block
 from app.ai import codex_provider as bridge
 from app.errors import ProviderError
 
@@ -64,6 +64,65 @@ async def test_unavailable_service_fails_without_tools_or_trade(tmp_path, monkey
     with pytest.raises(ProviderError):
         async for _ in provider.run(system='test', messages=[], tools=[], max_tokens=20, model='gpt-6.1-terra', capabilities=Capabilities(False, False)):
             pass
+
+
+async def test_tool_free_check_surfaces_capacity_before_the_server_retry(tmp_path, monkeypatch):
+    async def server(ws):
+        async for raw in ws:
+            msg = json.loads(raw)
+            if msg.get('method') == 'initialize':
+                await ws.send(json.dumps({'id': msg['id'], 'result': {}}))
+            elif msg.get('method') == 'thread/start':
+                await ws.send(json.dumps({'id': msg['id'], 'result': {'thread': {'id': 'thread'}}}))
+            elif msg.get('method') == 'turn/start':
+                await ws.send(json.dumps({'id': msg['id'], 'result': {}}))
+                await ws.send(json.dumps({'method': 'error', 'params': {
+                    'threadId': 'thread', 'turnId': 'turn', 'willRetry': True,
+                    'error': {'message': 'Selected model is at capacity.', 'codexErrorInfo': 'serverOverloaded'},
+                }}))
+
+    async with serve(server, '127.0.0.1', 0) as listener:
+        monkeypatch.setattr(bridge, '_URL', f'ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}')
+        token = tmp_path / 'token'
+        token.write_text('test')
+        provider = bridge.CodexProvider(token)
+        async with asyncio.timeout(2):
+            with pytest.raises(ProviderError, match='at capacity') as error:
+                async for _ in provider.run(system='test', messages=[], tools=[], max_tokens=20,
+                                            model='gpt-6.1-terra', capabilities=Capabilities(False, False)):
+                    pass
+        assert error.value.kind == 'overloaded' and not provider._turns
+
+
+async def test_luna_is_available_only_to_the_tool_free_signal_check(tmp_path, monkeypatch):
+    requests = {}
+
+    async def server(ws):
+        async for raw in ws:
+            msg = json.loads(raw)
+            method = msg.get('method')
+            if 'id' not in msg:
+                continue
+            requests[method] = msg['params']
+            result = {'thread': {'id': 'signal-check'}} if method == 'thread/start' else {}
+            await ws.send(json.dumps({'id': msg['id'], 'result': result}))
+            if method == 'turn/start':
+                await ws.send(json.dumps({'method': 'item/agentMessage/delta', 'params': {'delta': 'yes'}}))
+                await ws.send(json.dumps({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}}))
+
+    async with serve(server, '127.0.0.1', 0) as listener:
+        monkeypatch.setattr(bridge, '_URL', f'ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}')
+        token = tmp_path / 'token'
+        token.write_text('test')
+        provider = bridge.CodexProvider(token)
+        caps = Capabilities(False, False, source='triage')
+        args = {'system': 'Classify', 'messages': [], 'max_tokens': 32, 'model': 'gpt-6-luna', 'capabilities': caps}
+        assert [event.text async for event in provider.run(tools=[], **args) if isinstance(event, TextDelta)] == ['yes']
+        assert requests['thread/start']['model'] == requests['turn/start']['model'] == 'gpt-6-luna'
+        assert requests['thread/start']['dynamicTools'] == [] and requests['turn/start']['effort'] == 'low'
+        with pytest.raises(ProviderError, match='unsupported Codex model'):
+            async for _ in provider.run(tools=[ToolSpec('demo', 'demo', {'type': 'object'})], **args):
+                pass
 
 
 async def test_duplicate_tool_call_id_is_never_returned_twice(tmp_path, monkeypatch):

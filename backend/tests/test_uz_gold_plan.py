@@ -157,6 +157,36 @@ async def test_channel_stop_price_is_sent_on_both_protected_orders(data_dir, sid
     assert abs(abs(first['tp'] - first['price_open']) - abs(first['price_open'] - stop)) < .01
 
 
+@pytest.mark.parametrize('output,acted', [
+    ('ENTRY\nSELL 3705-710\nTP 3685\nTP 3665', True),
+    ('ENTRY\nSELL 3705-710\nTP 3680\nTP 3665', False),
+    ('NO', False),
+])
+async def test_unrecognized_cyrillic_zone_is_interpreted_once_before_execution(data_dir, output, acted):
+    from app.db import session_scope, set_setting
+    from app.models import Source
+    from tests.test_executor import _build
+    from tests.test_fast_entry import _drive, _install_provider, _ScriptedProvider, _seed
+
+    _, broker, runtime = await _build(data_dir, armed=True)
+    broker.move("XAUUSDm", 3706)
+    chat_id = -1005555555555
+    async with session_scope() as session:
+        session.add(Source(kind='telegram', chat_id=chat_id, title='Gold', entity_type='channel', is_active=True))
+        await set_setting(session, 'ingest.research_only_chat_id', chat_id)
+        await set_setting(session, 'trading.uz_gold_policy', {'enabled': True, 'total_lots': .2, 'stop_distance': 15})
+    provider = _ScriptedProvider(output)
+    _install_provider(runtime, provider)
+    _, row_id = await _seed('3705-710 селл зона\n\nТП 3685\nТп 3665', message_id=12330)
+    result = await _drive(runtime, provider, row_id)
+    assert (result['decision'] == 'acted') == acted, result
+    request, = provider.calls
+    assert request['tools'] == [] and 'селл' in str(request['messages'])
+    assert len(broker.positions) == (2 if acted else 0)
+    if acted:
+        assert {p['tp'] for p in broker.positions.values()} == {3685, 3665}
+
+
 @pytest.mark.parametrize('side,text', [('buy', '81-78 buy zone SL 40pips'),
                                        ('sell', '78-81 sell zone SL 40pips')])
 async def test_initial_pip_stop_and_1r_follow_actual_slipped_fills(data_dir, side, text):
@@ -937,6 +967,80 @@ async def test_uncertain_single_ai_check_never_opens_a_position(data_dir, signal
     assert not broker.positions
 
 
+@pytest.mark.parametrize('outage,edited_side', [(1, None), (2, 'sell'), (2, 'buy')])
+async def test_gold_retries_a_transient_codex_failure_without_duplicating_an_entry(data_dir, outage, edited_side):
+    from datetime import datetime, timezone
+    from app.ai.uz_gold_zone import GOLD_AI_SERVICE_ERROR
+    from app.db import session_scope, set_setting
+    from app.errors import ProviderError
+    from app.models import Message, Source
+    from tests.test_executor import _build
+    from tests.test_fast_entry import _drive, _install_provider, _ScriptedProvider, _seed
+
+    class RecoveringProvider(_ScriptedProvider):
+        kind = 'codex'
+
+        def run(self, **kwargs):
+            response = super().run(**kwargs)
+            unavailable = len(self.calls) <= outage
+
+            async def stream():
+                if unavailable and outage == 1:
+                    raise TimeoutError()
+                if unavailable:
+                    raise ProviderError('Selected model is at capacity', kind='overloaded')
+                async for event in response:
+                    yield event
+
+            return stream()
+
+    _, broker, runtime = await _build(data_dir, armed=True)
+    chat_id = -1005555555555
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    async with session_scope() as session:
+        session.add(Source(kind='telegram', chat_id=chat_id, title='Gold', entity_type='channel', is_active=True))
+        await set_setting(session, 'ingest.research_only_chat_id', chat_id)
+        await set_setting(session, 'trading.uz_gold_policy', {'enabled': True, 'total_lots': .2, 'stop_distance': 15})
+    broker.move('XAUUSDm', 3626)
+    provider = RecoveringProvider('yes')
+    _install_provider(runtime, provider)
+    previous_provider = runtime.provider
+
+    async def configured_provider():
+        provider, _, caps = await previous_provider()
+        return provider, 'gpt-6.1-terra', caps
+
+    runtime.provider = configured_provider
+    source_id, original_id = await _seed('Gold sell 3624-28', message_id=12283, posted_at=now)
+    first = await _drive(runtime, provider, original_id)
+    assert [call['model'] for call in provider.calls] == ['gpt-6.1-terra', 'gpt-6-luna']
+    assert first['model'] == 'gpt-6-luna'
+    if edited_side is None:
+        assert first['decision'] == 'acted' and len(broker.positions) == 2
+        assert len(provider.calls) == 2
+        return
+    assert first['error'] == GOLD_AI_SERVICE_ERROR and len(provider.calls) == 2
+    assert not broker.positions and await runtime.armed()
+    async with session_scope() as session:
+        edit = Message(source_id=source_id, message_id=12283, revision=2, kind='text', status='pending',
+                       text=f'Gold {edited_side} 3624-28\n\nTP 3604\nTP 3584', posted_at=now,
+                       edit_date=int(now.replace(tzinfo=timezone.utc).timestamp()))
+        session.add(edit)
+        await session.flush()
+        edit_id = edit.id
+    revised = await _drive(runtime, provider, edit_id)
+    if edited_side == 'sell':
+        assert revised['decision'] == 'acted', revised
+        assert len(provider.calls) == 3 and len(broker.positions) == 2
+        assert provider.calls[-1]['model'] == 'gpt-6.1-terra'
+        assert sorted(p['tp'] for p in broker.positions.values()) == [3584, 3604]
+        await _drive(runtime, provider, edit_id)
+        assert len(broker.positions) == 2
+    else:
+        assert revised['decision'] == 'ignored' and not broker.positions
+        assert len(provider.calls) == 2
+
+
 async def test_missing_broker_stop_disarms_and_blocks_second_leg(data_dir):
     from datetime import datetime, timezone
     from app.db import session_scope, set_setting
@@ -1336,6 +1440,141 @@ async def test_wait_does_not_retry_uncertain_broker_error_or_expired_timeout():
     assert calls.count('broker') == 1
 
 
+@pytest.mark.parametrize("pre_send", [True, False])
+async def test_daily_risk_wait_retries_only_a_proven_pre_send_refusal(pre_send):
+    from app.ai.uz_gold_plan import wait_for_gold_entry
+    from app.trading.daily_gold_size import GOLD_RISK_CHANGED
+
+    refusal = dict(ok=False, stage="channel_profile", message=GOLD_RISK_CHANGED,
+                   pre_send_quote_risk=pre_send)
+    calls = []
+    clock = [0.]
+
+    async def attempt():
+        calls.append(clock[0])
+        return refusal if len(calls) == 1 else {"ok": True}
+
+    async def sleep(delay):
+        clock[0] += delay
+
+    result = await wait_for_gold_entry(attempt, wait_seconds=5, sleep=sleep, monotonic=lambda: clock[0])
+    assert calls == ([0, 1] if pre_send else [0])
+    assert result == ({"ok": True} if pre_send else refusal)
+
+
+@pytest.mark.parametrize("post,edit,bid,ai,field,level,outcome", [
+    ("70-75 сел", "70-75 сел Sl 80", 3772.906, "ENTRY\nSELL 70-75", "sl", 3780, "applied"),
+    ("3781-85 селл зона", "3781-85 селл зона Тп 60 Тп 40", 3781.834, "ENTRY\nSELL 3781-85", "tp", 3760, "applied"),
+    ("3776-81 sell TP 3755 TP 3735", "3776-81 sell TP 3755 TP 3735 Sl 85", 3776.203, "yes", "sl", 3785, "applied"),
+    ("70-75 сел", "70-75 сел Sl 80", 3774.2, "ENTRY\nSELL 70-75", "sl", 3780, "crossed"),
+    ("70-75 сел", "70-75 сел Sl 80", 3774.2, "ENTRY\nSELL 70-75", "sl", 3780, "ack_only"),
+])
+async def test_archived_gold_edits_modify_the_same_position(data_dir, post, edit, bid, ai, field, level, outcome):
+    from app.db import session_scope, set_setting
+    from app.models import Message, Source
+    from tests.test_executor import _build
+    from tests.test_fast_entry import _drive, _install_provider, _ScriptedProvider, _seed
+
+    _, broker, runtime = await _build(data_dir)
+    broker.move("XAUUSDm", bid)
+    chat_id = -1005555555555
+    async with session_scope() as session:
+        session.add(Source(kind="telegram", chat_id=chat_id, title="Gold", entity_type="channel", is_active=True))
+        await set_setting(session, "ingest.research_only_chat_id", chat_id)
+        await set_setting(session, "trading.uz_gold_policy", {
+            "enabled": True, "mode": "small_account", "total_lots": .01, "stop_distance": 7,
+        })
+    provider = _ScriptedProvider(ai)
+    _install_provider(runtime, provider)
+    _, original_id = await _seed(post, message_id=12493)
+    opened = await _drive(runtime, provider, original_id)
+    assert opened["decision"] == "acted", opened
+    ticket, = broker.positions
+    initial_level = broker.positions[ticket][field]
+    assert initial_level != level
+    if outcome == "crossed":
+        broker.move("XAUUSDm", level + .01)
+    elif outcome == "ack_only":
+        send = runtime.rpc.order_send
+
+        async def unchanged_broker(request):
+            result = await send(request)
+            broker.positions[ticket][field] = initial_level
+            return result
+
+        runtime.rpc.order_send = unchanged_broker
+
+    async with session_scope() as session:
+        original = await session.get(Message, original_id)
+        update = Message(source_id=original.source_id, message_id=12493, edit_date=1, revision=2,
+                         kind="text", status="pending", text=edit, posted_at=original.posted_at)
+        session.add(update)
+        await session.flush()
+        edit_id = update.id
+    changed = await _drive(runtime, provider, edit_id)
+    assert list(broker.positions) == [ticket]
+    if outcome == "applied":
+        assert changed["decision"] == "acted", changed
+        assert broker.positions[ticket][field] == level
+    else:
+        assert changed["status"] == "error", changed
+        expected = "already reached" if outcome == "crossed" else "did not match MT5 readback"
+        assert expected in changed["summary"]
+        assert broker.positions[ticket][field] == initial_level
+    assert sum(name == "order_send" and entry["request"]["action"] == 1
+               for name, entry in broker.calls) == 1
+
+
+@pytest.mark.parametrize("text,answer,reply,status,changed", [
+    ("70-75 sell, 80ga stopni suring", "UPDATE\nSL 80", False, "finished", True),
+    ("80ga stopni suring", "UPDATE\nSL 80", True, "finished", True),
+    ("70-75 sell, agar narx 80ga borsa SL 80", "IGNORE", False, "finished", False),
+    ("70-75 sell, 92ga stopni suring", "UPDATE\nSL 92", False, "error", False),
+    ("70-75 sell, 80ga stopni suring", "UPDATE\nSL 81", False, "finished", False),
+    ("70-75 buy, 80ga stopni suring", "UPDATE\nSL 80", False, "error", False),
+])
+async def test_gold_protection_model_interprets_only_the_linked_position(data_dir, text, answer, reply, status, changed):
+    from app.db import session_scope, set_setting
+    from app.models import Message, Source
+    from tests.test_executor import _build
+    from tests.test_fast_entry import _drive, _install_provider, _ScriptedProvider, _seed
+
+    _, broker, runtime = await _build(data_dir)
+    broker.move("XAUUSDm", 3774.2)
+    chat_id = -1005555555555
+    async with session_scope() as session:
+        session.add(Source(kind="telegram", chat_id=chat_id, title="Gold", entity_type="channel", is_active=True))
+        await set_setting(session, "ingest.research_only_chat_id", chat_id)
+        await set_setting(session, "trading.uz_gold_policy", {
+            "enabled": True, "mode": "small_account", "total_lots": .01, "stop_distance": 7,
+        })
+    provider = _ScriptedProvider("yes")
+    _install_provider(runtime, provider)
+    source_id, first_id = await _seed("70-75 sell", message_id=12493)
+    assert (await _drive(runtime, provider, first_id))["decision"] == "acted"
+    ticket, = broker.positions
+    initial_sl, initial_tp = (broker.positions[ticket][field] for field in ("sl", "tp"))
+    async with session_scope() as session:
+        original = await session.get(Message, first_id)
+        update = Message(
+            source_id=source_id, message_id=12494 if reply else 12493, edit_date=0 if reply else 1,
+            revision=1 if reply else 2, reply_to_message_id=12493 if reply else None,
+            kind="text", status="pending", text=text, posted_at=original.posted_at,
+        )
+        session.add(update)
+        await session.flush()
+        update_id = update.id
+
+    model = _ScriptedProvider(answer)
+    _install_provider(runtime, model)
+    outcome = await _drive(runtime, model, update_id)
+    assert outcome["status"] == status, outcome
+    assert len(model.calls) == 1 and not model.calls[0]["tools"]
+    assert list(broker.positions) == [ticket]
+    assert broker.positions[ticket]["sl"] == (3780 if changed else initial_sl)
+    assert broker.positions[ticket]["tp"] == initial_tp
+
+
 async def test_waiting_signal_opens_on_return_to_zone_with_fake_broker(data_dir):
     import asyncio
     from datetime import datetime, timezone
@@ -1469,6 +1708,105 @@ async def test_waiting_entry_rechecks_edit_and_disarmed_state(data_dir):
         session.add(Message(source_id=ctx.source_id, message_id=2601, edit_date=1, revision=2, kind='text', status='pending', text='81-78 sell zone', posted_at=now))
     assert not (await executor.open_uz_gold_signal(ctx))['ok']
     assert not broker.positions
+
+
+async def test_price_drift_after_order_check_keeps_waiting_before_first_send(data_dir):
+    from app.ai.uz_gold_plan import wait_for_gold_entry
+    from app.db import session_scope, set_setting
+    from app.models import Source
+    from app.trading.executor import RunContext
+    from tests.test_executor import _build
+    from tests.test_fast_entry import _seed
+
+    executor, broker, runtime = await _build(data_dir, armed=True)
+    chat_id = -1005555555555
+    async with session_scope() as session:
+        session.add(Source(kind="telegram", chat_id=chat_id, title="Gold", entity_type="channel", is_active=True))
+        await set_setting(session, "ingest.research_only_chat_id", chat_id)
+        await set_setting(session, "trading.uz_gold_policy", {
+            "enabled": True, "total_lots": .01, "stop_distance": 7, "mode": "small_account",
+            "entry_wait_seconds": 300, "zone_tolerance": 2,
+        })
+    source_id, row_id = await _seed("78-81 buy zone TP 2390", message_id=12361)
+    ctx = RunContext("test-live-zone-wait", f"SIG:{source_id}:12361", source_id, row_id, waiting_for_zone=True)
+    broker.move("XAUUSDm", 2380)
+    check = runtime.rpc.order_check
+    checks = 0
+
+    async def move_after_first_check(request):
+        nonlocal checks
+        result = await check(request)
+        checks += 1
+        if checks == 1:
+            broker.move("XAUUSDm", 2384)
+        return result
+
+    runtime.rpc.order_check = move_after_first_check
+    clock = [0.]
+
+    async def sleep(seconds):
+        assert not any(name == "order_send" for name, _ in broker.calls)
+        broker.move("XAUUSDm", 2380)
+        clock[0] += seconds
+
+    result = await wait_for_gold_entry(lambda: executor.open_uz_gold_signal(ctx), wait_seconds=300,
+                                       sleep=sleep, monotonic=lambda: clock[0])
+    assert result["ok"], result
+    assert checks == 2 and clock[0] == 1
+    assert sum(name == "order_send" for name, _ in broker.calls) == 1
+
+
+async def test_daily_risk_drift_stays_in_wait_before_first_broker_send(data_dir, caplog):
+    import logging
+    from app.ai.uz_gold_plan import wait_for_gold_entry
+    from app.db import session_scope, set_setting
+    from app.models import Source
+    from app.trading.executor import RunContext
+    from tests.test_executor import _build
+    from tests.test_fast_entry import _seed
+
+    executor, broker, runtime = await _build(data_dir, balance=100.08)
+    runtime.settings = runtime.settings.model_copy(update={
+        "DAILY_PROFIT_TARGET_PERCENT": 20, "DAILY_PROFIT_DYNAMIC_GOLD_SIZE": True,
+    })
+    chat_id = -1005555555555
+    account = broker.m_account_info()
+    async with session_scope() as session:
+        session.add(Source(kind="telegram", chat_id=chat_id, title="Gold", entity_type="channel", is_active=True))
+        await set_setting(session, "ingest.research_only_chat_id", chat_id)
+        await set_setting(session, "trading.account_binding", {"login": account["login"], "server": account["server"]})
+        await set_setting(session, "trading.uz_gold_policy", {
+            "enabled": True, "total_lots": .2, "stop_distance": 15, "entry_wait_seconds": 300,
+        })
+    source_id, row_id = await _seed("78-81 sell TP 2370", message_id=12479)
+    ctx = RunContext("test-live-risk-wait", f"SIG:{source_id}:12479", source_id, row_id, waiting_for_zone=True)
+    broker.move("XAUUSDm", 2380)
+    check = runtime.rpc.order_check
+    checks = 0
+
+    async def move_after_first_check(request):
+        nonlocal checks
+        result = await check(request)
+        checks += 1
+        if checks == 1:
+            broker.move("XAUUSDm", 2379.5)  # Inside the entry zone, but above the plan's loss limit.
+        return result
+
+    runtime.rpc.order_check = move_after_first_check
+    clock = [0.]
+
+    async def sleep(seconds):
+        assert not any(name == "order_send" for name, _ in broker.calls)
+        broker.move("XAUUSDm", 2380)
+        clock[0] += seconds
+
+    with caplog.at_level(logging.INFO, logger="app.trading.daily_gold_size"):
+        result = await wait_for_gold_entry(lambda: executor.open_uz_gold_signal(ctx), wait_seconds=300,
+                                           sleep=sleep, monotonic=lambda: clock[0])
+    assert result["ok"], result
+    assert checks == 2 and clock[0] == 1
+    assert sum(name == "order_send" for name, _ in broker.calls) == 1
+    assert "sizing_bid=2380" in caplog.text and "current_bid=2379.5" in caplog.text
 
 
 @pytest.mark.parametrize('change', ['targets', 'direction', 'zone', 'other_text', 'other_post'])
@@ -1942,10 +2280,12 @@ async def test_unrecognized_edited_post_gets_ai_review_but_never_opens(data_dir,
         session.add(Source(kind='telegram', chat_id=chat_id, title='Gold', entity_type='channel', is_active=True))
         await set_setting(session, 'ingest.research_only_chat_id', chat_id)
         await set_setting(session, 'trading.uz_gold_policy', {'enabled': True, 'total_lots': .2, 'stop_distance': 15})
-    provider = _ScriptedProvider(verdict); _install_provider(runtime, provider)
+    provider = _ScriptedProvider('no'); _install_provider(runtime, provider)
     source_id, original_id = await _seed('Signal tez orada', message_id=13337, posted_at=now)
     original = await _drive(runtime, provider, original_id)
-    assert original['decision'] == 'ignored' and not provider.calls and not broker.positions
+    assert original['decision'] == 'ignored' and len(provider.calls) == 1 and not broker.positions
+    provider.calls.clear()
+    provider.text = verdict
 
     async with session_scope() as session:
         edit = Message(source_id=source_id, message_id=13337, revision=2,

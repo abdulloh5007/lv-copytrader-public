@@ -81,6 +81,29 @@ async def test_public_notes_use_daily_goal_and_only_safe_simulation_totals(data_
     assert "SIG:1:20" not in str(data) and "XAUUSDm" not in str(data)
 
 
+async def test_public_balances_show_active_ledgers_and_tp200_small_sizing(data_dir):
+    from app.trading.lot_comparison import PREFIX
+    from app.trading.tp75_simulation import storage_keys
+
+    await init_db()
+    day = date(2026, 12, 3)
+    key = day.isoformat()
+    async with session_scope() as session:
+        await set_setting(session, PREFIX + key, {"target": 20, "opened": [{"result": {"gross": -7.51}}],
+                                                 "net": -7.51, "reached": False, "pip": .1})
+        for index, (addons, classic) in enumerate(((False, False), (True, False), (False, True))):
+            control, prefix = storage_keys(addons, classic=classic)
+            await set_setting(session, control, {"start": key, "day": key, "balance": 1000 + index})
+            if not addons:
+                await set_setting(session, prefix + key, {"opening": 1000 + index, "net": -10.52, "signals": []})
+    cfg = settings.model_copy(update={"PERFORMANCE_START_DATE": day, "PERFORMANCE_CURRENCY": "USD"})
+    snapshot = await public_snapshot(cfg, day, account_balance=115.75)
+    assert snapshot["balances"] == {"actual": 115.75, "tp75": 989.48, "tp200": 991.48}
+    assert snapshot["tp200_small"] == {"scale": .1, "starting_balance": 1000}
+    current = next(item for item in snapshot["week"]["days"] if item["date"] == key)
+    assert "comparison" not in current and "tp75_addons" not in current
+
+
 @pytest.mark.parametrize("side,sign", [("buy", 1), ("sell", -1)])
 def test_exit_review_tracks_channel_targets_and_price_after_first_tp(side, sign):
     from app.trading.exit_review import initial_review, replay
@@ -193,7 +216,8 @@ async def test_lot_comparison_loads_archived_balance_and_publishes_candles_separ
     assert published["target"] == 28 and published["reached"]
     [trade] = published["opened"]
     assert trade["tp"] == 2394 and trade["result"]["gross"] == 28
-    assert set(published) == {"target", "opened", "reached", "pip"}
+    assert set(published) == {"target", "opened", "reached", "pip", "balance"}
+    assert published["balance"] == 168
     candles = await public_chart(selected)
     assert candles["interval"] == 60
     assert [candle[2] for candle in candles["bid"]] == [2390, 2394]

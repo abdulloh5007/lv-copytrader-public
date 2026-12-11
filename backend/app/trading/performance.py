@@ -132,12 +132,13 @@ def report_html(period: str, data: dict, currency: str, simulation: list[dict] |
             f'{paper_section}</html>').encode()
 
 
-async def public_snapshot(config, today: date) -> dict:
+async def public_snapshot(config, today: date, *, account_balance: float | None = None) -> dict:
     from app.trading.daily_simulation import period_totals
     from app.trading.daily_target import STATE_KEY
     from app.trading.exit_review import public_reviews
-    from app.trading.lot_comparison import public_days
-    from app.trading.tp75_simulation import CLASSIC_CONTROL, CLASSIC_HISTORY_DAYS, public_days as tp75_days
+    from app.trading.tp75_simulation import (
+        CLASSIC_HISTORY_DAYS, CLASSIC_LOT, CLASSIC_SMALL_LOT, STARTING_BALANCE, public_days as tp75_days, storage_keys,
+    )
 
     week, month = week_start(today), month_start(today)
     visible_start = min(week, month)
@@ -145,12 +146,20 @@ async def public_snapshot(config, today: date) -> dict:
     estimates = await period_totals(first.isoformat(), (today + timedelta(days=1)).isoformat())
     paper = {row["date"]: row for row in estimates if row["currency"] == config.PERFORMANCE_CURRENCY}
     reviews = await public_reviews(first.isoformat(), today.isoformat())
-    comparisons = await public_days(first, today)
     tp75_start, tp75 = await tp75_days(first, today)
-    tp75_addons_start, tp75_addons = await tp75_days(first, today, include_addons=True)
+    today_key = today.isoformat()
+    balances = {"actual": account_balance}
+    controls = {}
     async with session_scope() as session:
         current_goal = await get_setting(session, STATE_KEY, {})
-        classic_control = await get_setting(session, CLASSIC_CONTROL, {})
+        for mode, classic_mode in (("tp75", False), ("tp200", True)):
+            control_key, prefix = storage_keys(False, classic=classic_mode)
+            control = await get_setting(session, control_key, {})
+            controls[mode] = control
+            active_day = control.get("day")
+            state = await get_setting(session, prefix + active_day, {}) if active_day else {}
+            balances[mode] = round(state["opening"] + round(state["net"], 2), 2) if state else control.get("balance")
+    classic_control = controls["tp200"]
     reached_day = current_goal.get("date") if isinstance(current_goal, dict) and current_goal.get("reached") else None
     periods = {
         "week": await calendar_data(config, week, week + timedelta(days=7), today=today),
@@ -172,12 +181,8 @@ async def public_snapshot(config, today: date) -> dict:
                                      "closed": estimate["closed"], "open": estimate["open"]}
             if day["date"] in reviews:
                 day["reviews"] = reviews[day["date"]]
-            if day["date"] in comparisons:
-                day["comparison"] = comparisons[day["date"]]
             if day["date"] in tp75:
                 day["tp75"] = tp75[day["date"]]
-            if day["date"] in tp75_addons:
-                day["tp75_addons"] = tp75_addons[day["date"]]
     history = {"start": classic_start.isoformat(), "end": (classic_end - timedelta(days=1)).isoformat(),
                "days": [], "net": 0, "active_days": 0, "win_days": 0, "loss_days": 0, "unknown": 0}
     for offset in range(CLASSIC_HISTORY_DAYS):
@@ -188,9 +193,10 @@ async def public_snapshot(config, today: date) -> dict:
         if key in classic:
             item["tp200"] = classic[key]
         history["days"].append(item)
-    return {"today": today.isoformat(), "currency": config.PERFORMANCE_CURRENCY, "timezone": TZ.key,
-            "tp75_start": tp75_start, "tp75_addons_start": tp75_addons_start,
+    return {"today": today_key, "currency": config.PERFORMANCE_CURRENCY, "timezone": TZ.key, "balances": balances,
+            "tp75_start": tp75_start,
             "tp200_start": classic_start.isoformat(), "tp200_through": classic_control.get("day"),
+            "tp200_small": {"scale": round(CLASSIC_SMALL_LOT / CLASSIC_LOT, 6), "starting_balance": STARTING_BALANCE},
             "tp200_history": history, **periods}
 
 
@@ -199,12 +205,17 @@ async def run_performance(runtime, app_state) -> None:
 
     config = runtime.settings
     while True:
+        now = datetime.now(TZ)
+        balance = None
         try:
-            now = datetime.now(TZ)
+            balance = await sample_equity(runtime, now.astimezone(UTC))
+        except Exception:
+            log.exception("performance_equity_sample_failed")
+        try:
             today = now.date()
             week, month = week_start(today), month_start(today)
             if config.PERFORMANCE_PUBLIC:
-                app_state.performance_snapshot = await public_snapshot(config, today)
+                app_state.performance_snapshot = await public_snapshot(config, today, account_balance=balance)
             if config.PERFORMANCE_TELEGRAM and now.hour >= 8:
                 for name, start, end in (("week", week - timedelta(days=7), week),
                                          ("month", month_start(month - timedelta(days=1)), month)):
@@ -222,8 +233,4 @@ async def run_performance(runtime, app_state) -> None:
                             key, name, data, report_html(name, data, config.PERFORMANCE_CURRENCY, simulation))
         except Exception:
             log.exception("performance_refresh_failed")
-        try:
-            await sample_equity(runtime, datetime.now(UTC))
-        except Exception:
-            log.exception("performance_equity_sample_failed")
         await asyncio.sleep(60)

@@ -172,13 +172,17 @@ async def advance(runtime, now: float) -> None:
             if min(ref.pip_size, ref.trade_tick_size, ref.trade_tick_value) <= 0:
                 continue
             state = new_day(plans, round(balance * TARGET_PERCENT / 100, 2), ref)
+            state["opening"] = balance
         else:
             cutoff = state.get("reached_at", state["through"])
             before = [plan for plan in state["plans"] if plan[1] <= cutoff]
             after = [plan for plan in plans if plan[1] <= cutoff]
             if before != after:
                 ref = await runtime.resolver.get(symbol)
+                opening = state.get("opening")
                 state = new_day(plans, state["target"], ref)
+                if opening is not None:
+                    state["opening"] = opening
             state["plans"] = plans
         if state.get("interval") != CANDLE_SECONDS:
             # Rebuild minute candles from quotes without re-evaluating completed trades.
@@ -220,7 +224,11 @@ async def public_days(start: date, today: date) -> dict:
     days = {}
     for key, raw in rows:
         state = json.loads(raw)
-        days[key.removeprefix(PREFIX)] = {field: state[field] for field in ("target", "opened", "reached", "pip")}
+        item = {field: state[field] for field in ("target", "opened", "reached", "pip")}
+        opening = state.get("opening")
+        if opening is not None:
+            item["balance"] = round(opening + state["net"], 2)
+        days[key.removeprefix(PREFIX)] = item
     return days
 
 

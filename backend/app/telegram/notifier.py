@@ -321,6 +321,8 @@ STRINGS: Final[dict[str, dict[str, str]]] = {
         "subject.mt5_disconnected": "MT5 disconnected",
         "subject.provider_failing": "the AI provider is failing",
         "subject.queue_overflow": "the ingest queue overflowed",
+        "subject.signal_review": "signal review",
+        "subject.edited_post": "edited post needs review",
         "link.signal_post": "Signal post",
         "unit.points": "pts",
         "value.none": "—",
@@ -434,6 +436,8 @@ STRINGS: Final[dict[str, dict[str, str]]] = {
         "subject.mt5_disconnected": "MT5 отключён",
         "subject.provider_failing": "ИИ-провайдер недоступен",
         "subject.queue_overflow": "очередь сообщений переполнена",
+        "subject.signal_review": "проверка сигнала",
+        "subject.edited_post": "правка сигнала",
         "link.signal_post": "Сообщение-сигнал",
         "unit.points": "пт",
         "value.none": "—",
@@ -2213,10 +2217,11 @@ class Notifier:
         lines = [self._head("title.rejected", kw, locale)]
         action = _first(kw, "action", "tool", "operation")
         if action is not None:
-            lines.append(self._line("label.action", _num(action), locale))
+            label = _RU_ACTIONS.get(str(action), "Торговая операция") if locale == 'ru' else action
+            lines.append(self._line("label.action", _num(label), locale))
         retcode = _first(kw, "retcode")
         retcode_name = _first(kw, "retcode_name")
-        if retcode is not None or retcode_name is not None:
+        if locale != 'ru' and (retcode is not None or retcode_name is not None):
             parts: list[str] = []
             if retcode is not None:
                 parts.append(_num(retcode))
@@ -2224,8 +2229,13 @@ class Notifier:
                 parts.append(_bold(_esc(retcode_name, limit=MAX_CODE_CHARS)))
             lines.append(self._line("label.code", " ".join(parts), locale))
         broker = _first(kw, "message", "broker_message", "comment")
-        if broker is not None:
-            lines.append(self._line("label.broker", _esc(broker), locale))
+        if broker is not None or (locale == 'ru' and (retcode is not None or retcode_name is not None)):
+            code = str(retcode_name or "").removeprefix("TRADE_RETCODE_")
+            detail = _RU_BROKER_CODES.get(code) if locale == 'ru' else None
+            detail = detail or _operator_detail(broker, locale, "Точная причина сохранена в журнале.")
+            if not detail and locale == 'ru':
+                detail = "Точная причина сохранена в журнале."
+            lines.append(self._line("label.broker" if code or retcode is not None else "label.reason", _esc(detail), locale))
         lines.extend(self._ticket_lines(kw, locale))
         lines.extend(self._signal_lines(kw, locale))
         lines.extend(self._reason_lines(kw, locale))
@@ -2259,7 +2269,8 @@ class Notifier:
             ("trading was disabled", "Automatic trading was disabled before entry.", "Автоторговля была отключена до входа."),
             ("gold channel entry could not be verified", "The entry could not be verified; no new order was sent.", "Не удалось проверить вход; новый ордер не отправлен."),
         )
-        translated = next((ru if locale == 'ru' else en for key, en, ru in explanations if key in reason), reason)
+        translated = next((ru if locale == 'ru' else en for key, en, ru in explanations if key in reason),
+                          _operator_detail(reason, locale, "Условия входа не выполнены. Точная причина в журнале."))
         if translated:
             lines.append(self._line("label.reason", _esc(translated), locale))
         lines.extend(self._signal_lines(kw, locale))
@@ -2281,6 +2292,7 @@ class Notifier:
         lines.extend(self._ticket_lines(kw, locale))
         detail = _first(kw, "detail", "message", "text")
         if detail is not None:
+            detail = _operator_detail(detail, locale, "Есть событие, которое требует проверки. Подробности в журнале.")
             lines.append(self._line("label.detail", _esc(detail), locale))
         lines.extend(self._reason_lines(kw, locale))
         return "\n".join(lines)
@@ -2288,7 +2300,7 @@ class Notifier:
     # ---- builder helpers ---------------------------------------------------
 
     def _locale_of(self, kw: Mapping[str, Any]) -> str:
-        """Locale for one render call: an explicit override, else the cached `ui.locale`."""
+        """Prefer the explicit locale, then the bot's cached language."""
         override = kw.get("locale")
         if override:
             return normalize_locale(override)
@@ -2391,7 +2403,9 @@ class Notifier:
                 enabled = bool(await get_setting(session, "notifier.enabled", False))
                 types_raw = await get_setting(session, "notifier.types", None)
                 admins_raw = await get_setting(session, "notifier.admin_ids", None)
-                locale_raw = await get_setting(session, "ui.locale", DEFAULT_LOCALE)
+                locale_raw = await get_setting(session, "notifier.locale")
+                if locale_raw not in ("en", "ru"):
+                    locale_raw = await get_setting(session, "ui.locale", DEFAULT_LOCALE)
         except Exception as exc:  # noqa: BLE001 - a broken store must not break notifications
             log.warning("notifier_settings_read_failed error=%s", exc)
             return self._config
@@ -2781,7 +2795,71 @@ _SUBJECT_KEYS: Final[dict[str, str]] = {
     "provider_error": "subject.provider_failing",
     "queue_overflow": "subject.queue_overflow",
     "ingest_overflow": "subject.queue_overflow",
+    "ai signal check": "subject.signal_review",
+    "edited post needs review": "subject.edited_post",
 }
+
+_RU_ACTIONS: Final[dict[str, str]] = {
+    "signal": "Обработка сигнала",
+    "open_market": "Вход по рынку",
+    "place_pending": "Выставление отложенного ордера",
+    "modify_order": "Изменение ордера",
+    "close_position": "Закрытие позиции",
+}
+
+_RU_BROKER_CODES: Final[dict[str, str]] = {
+    "REQUOTE": "Брокер предложил другую цену.",
+    "PRICE_CHANGED": "Цена изменилась до исполнения ордера.",
+    "PRICE_OFF": "Брокер не предоставил актуальную цену.",
+    "INVALID_STOPS": "Брокер отклонил стоп-лосс или тейк-профит.",
+    "INVALID_VOLUME": "Брокер отклонил указанный объём.",
+    "NO_MONEY": "На счёте не хватает свободной маржи.",
+    "MARKET_CLOSED": "Рынок закрыт.",
+    "TRADE_DISABLED": "Брокер отключил торговлю по этому инструменту.",
+    "CONNECTION": "Связь с MT5 потеряна. Проверьте состояние ордера.",
+    "TIMEOUT": "Брокер не подтвердил результат вовремя. Проверьте состояние ордера.",
+}
+
+_RU_OPERATOR_DETAILS: Final[dict[str, str]] = {
+    "price no longer meets the daily sizing risk limit":
+        "Цена изменилась перед отправкой. Возможный убыток по стопу превысил допустимый лимит, поэтому ордер не отправлен.",
+    "no broker lot meets the daily risk":
+        "Даже минимальный объём не проходит проверку риска, маржи или стопа.",
+    "price has reached or passed the take-profit": "Цена уже дошла до тейк-профита до входа.",
+    "price no longer meets the fallback tp reward requirement":
+        "По новой цене ожидаемая прибыль уже не покрывает заданный риск.",
+    "daily target reached": "Дневная цель достигнута. Сигнал учитывается в симуляции.",
+    "ai model was at capacity": "ИИ перегружен. Ордер не отправлен.",
+    "ai service failed during signal verification": "ИИ не ответил при проверке сигнала. Ордер не отправлен.",
+    "ai did not give a clear entry decision": "ИИ не смог подтвердить вход. Ордер не отправлен.",
+    "ai did not verify a direction and entry zone": "ИИ не смог подтвердить направление или зону входа.",
+    "channel requested a close or re-entry":
+        "Команда канала требует ручной проверки. Бот не менял позиции.",
+    "order outcome or protection could not be verified":
+        "Не удалось подтвердить исполнение или стоп-лосс. Автоторговля отключена. Проверьте позиции в MT5.",
+    "only part of the signal was filled":
+        "Исполнена только часть сигнала. Автоторговля отключена. Проверьте позиции в MT5.",
+    "edited channel post may contain a signal":
+        "Канал отредактировал пост. Проверьте новый текст и открытые позиции. Ордер не отправлен.",
+    "gold channel update failed": "Не удалось применить изменения канала. Проверьте позиции в MT5.",
+    "channel level update did not match mt5 readback":
+        "MT5 показал другие уровни после изменения. Проверьте позицию.",
+    "channel level update could not be verified at mt5":
+        "MT5 не подтвердил новые уровни. Проверьте позицию.",
+}
+
+
+def _operator_detail(value: Any, locale: str, fallback_ru: str) -> str:
+    text = str(value or "").strip()
+    if locale != "ru" or not text:
+        return text
+    normalized = text.casefold()
+    reached = re.search(r"channel stop (\d+(?:\.\d+)?) already reached; existing sl (\d+(?:\.\d+)?) kept",
+                        normalized)
+    if reached:
+        return f"Цена уже прошла стоп канала {reached[1]}. Действующий стоп {reached[2]} сохранён."
+    return next((message for key, message in _RU_OPERATOR_DETAILS.items() if key in normalized),
+                text if re.search(r"[а-яё]", normalized) else fallback_ru)
 
 
 def _cause_text(cause: Any, locale: str) -> str:
